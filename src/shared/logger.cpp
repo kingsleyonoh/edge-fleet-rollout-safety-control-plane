@@ -39,14 +39,109 @@ bool sensitiveKey(std::string_view key) {
          lower.find("database_url") != std::string::npos || lower == "dsn" || lower.ends_with("_dsn");
 }
 
+bool isSchemeChar(unsigned char value) {
+  return std::isalnum(value) != 0 || value == '+' || value == '-' || value == '.';
+}
+
+bool isAuthorityDelimiter(char value) {
+  return value == '/' || value == '?' || value == '#' || value == ' ' || value == '\t' || value == '\r' ||
+         value == '\n' || value == '"' || value == '\'' || value == ')' || value == ']' || value == '>' || value == ',';
+}
+
+bool isTokenDelimiter(char value) {
+  return value == ' ' || value == '\t' || value == '\r' || value == '\n' || value == '"' || value == '\'' ||
+         value == ',' || value == ';' || value == ')' || value == ']' || value == '}';
+}
+
+std::string redactUrlUserInfo(std::string_view input) {
+  std::string output;
+  output.reserve(input.size());
+  std::size_t cursor = 0;
+  while (cursor < input.size()) {
+    const auto sep = input.find("://", cursor);
+    if (sep == std::string_view::npos) {
+      output.append(input.substr(cursor));
+      break;
+    }
+    std::size_t schemeStart = sep;
+    while (schemeStart > cursor && isSchemeChar(static_cast<unsigned char>(input[schemeStart - 1]))) {
+      --schemeStart;
+    }
+    const bool validScheme = schemeStart < sep &&
+                             std::isalpha(static_cast<unsigned char>(input[schemeStart])) != 0 &&
+                             (schemeStart == 0 || !isSchemeChar(static_cast<unsigned char>(input[schemeStart - 1])));
+    const auto authStart = sep + 3;
+    if (!validScheme || authStart >= input.size()) {
+      output.append(input.substr(cursor, authStart - cursor));
+      cursor = authStart;
+      continue;
+    }
+    std::size_t authEnd = authStart;
+    while (authEnd < input.size() && !isAuthorityDelimiter(input[authEnd])) ++authEnd;
+    const auto authority = input.substr(authStart, authEnd - authStart);
+    const auto atPos = authority.rfind('@');
+    if (atPos != std::string_view::npos && authority.substr(0, atPos).find(':') != std::string_view::npos) {
+      output.append(input.substr(cursor, authStart - cursor));
+      output.append("[REDACTED]@");
+      cursor = authStart + atPos + 1;
+      continue;
+    }
+    output.append(input.substr(cursor, authEnd - cursor));
+    cursor = authEnd;
+  }
+  return output;
+}
+
+std::string redactBearerTokens(std::string_view input) {
+  static constexpr std::string_view kBearer = "bearer ";
+  std::string lower(input);
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+  std::string output;
+  output.reserve(input.size());
+  std::size_t cursor = 0;
+  while (cursor < input.size()) {
+    const auto match = lower.find(kBearer, cursor);
+    if (match == std::string::npos) {
+      output.append(input.substr(cursor));
+      break;
+    }
+    const bool boundary = match == 0 || (std::isalnum(static_cast<unsigned char>(input[match - 1])) == 0 && input[match - 1] != '_');
+    auto tokenStart = match + kBearer.size();
+    while (tokenStart < input.size() && (input[tokenStart] == ' ' || input[tokenStart] == '\t')) ++tokenStart;
+    if (!boundary || tokenStart >= input.size()) {
+      output.append(input.substr(cursor, match + kBearer.size() - cursor));
+      cursor = match + kBearer.size();
+      continue;
+    }
+    auto tokenEnd = tokenStart;
+    while (tokenEnd < input.size() && !isTokenDelimiter(input[tokenEnd])) ++tokenEnd;
+    if (tokenEnd == tokenStart) {
+      output.append(input.substr(cursor, tokenEnd - cursor));
+      cursor = tokenEnd;
+      continue;
+    }
+    output.append(input.substr(cursor, tokenStart - cursor));
+    output.append("[REDACTED]");
+    cursor = tokenEnd;
+  }
+  return output;
+}
+
 std::string redactStringValue(std::string_view raw) {
   std::string lower(raw);
   std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-  if (lower.starts_with("bearer ") || raw.starts_with("edge_live_") ||
-      ((lower.starts_with("postgres://") || lower.starts_with("postgresql://")) && raw.find('@') != std::string_view::npos)) {
+  if (lower.starts_with("bearer ") || raw.starts_with("edge_live_")) {
     return "[REDACTED]";
   }
-  return std::string(raw);
+  if (lower.starts_with("postgres://") || lower.starts_with("postgresql://")) {
+    const auto authStart = raw.find("://") + 3;
+    std::size_t authEnd = authStart;
+    while (authEnd < raw.size() && !isAuthorityDelimiter(raw[authEnd])) ++authEnd;
+    if (raw.substr(authStart, authEnd - authStart).find('@') != std::string_view::npos) {
+      return "[REDACTED]";
+    }
+  }
+  return redactBearerTokens(redactUrlUserInfo(raw));
 }
 
 Json redact(const Json& value, std::string_view key = {}) {

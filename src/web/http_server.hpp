@@ -37,6 +37,8 @@ struct HttpResponse {
 
 using RequestHandler = std::function<HttpResponse(const HttpRequest&)>;
 
+std::string serverBusyResponse();
+
 class HttpServer {
  public:
   HttpServer(std::string host, int port, RequestHandler handler, std::string bodySpoolDirectory = {}, std::size_t maxBodyBytes = 100ULL * 1024ULL * 1024ULL);

@@ -697,10 +697,11 @@ HttpResponse ControlPlane::handle(const HttpRequest& request) {
   if (const auto limited = rateLimit(request, auth); limited.has_value()) return *limited;
   if (path.starts_with("/app") && !auth.context.authenticated) return htmlRoute(request, auth);
   const auto sessionToken = cookie(request, "edgefleet_session");
-  if (!sessionToken.empty() && isMutation(request.method) &&
-      !shared::DigestService::constantTimeEqual(header(request, "x-csrf-token"),
-                                                shared::DigestService::hmacSha256Hex(config_.sessionEncryptionKey, sessionToken))) {
-    return errorResponse(403, "CSRF_REQUIRED", "A valid CSRF token is required for browser mutations.", auth.traceId);
+  if (!sessionToken.empty() && isMutation(request.method)) {
+    const auto expectedCsrf = shared::DigestService::hmacSha256Hex(config_.sessionEncryptionKey, sessionToken);
+    if (expectedCsrf.empty() || !shared::DigestService::constantTimeEqual(header(request, "x-csrf-token"), expectedCsrf)) {
+      return errorResponse(403, "CSRF_REQUIRED", "A valid CSRF token is required for browser mutations.", auth.traceId);
+    }
   }
   const auto effectiveBodySize = request.bodySize == 0 ? request.body.size() : request.bodySize;
   if (isMutation(request.method) && path != "/api/artifacts" && effectiveBodySize > kMaxJsonBodyBytes) {

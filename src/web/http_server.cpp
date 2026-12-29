@@ -92,6 +92,15 @@ std::string reason(int status) {
 
 }  // namespace
 
+std::string serverBusyResponse() {
+  static constexpr std::string_view kBody =
+      R"({"error":{"code":"SERVER_BUSY","message":"Too many concurrent requests.","trace_id":"srv"}})";
+  return "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " +
+         std::to_string(kBody.size()) +
+         "\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n" +
+         std::string(kBody);
+}
+
 HttpServer::HttpServer(std::string host, int port, RequestHandler handler, std::string bodySpoolDirectory, std::size_t maxBodyBytes)
     : host_(std::move(host)), port_(port), handler_(std::move(handler)), bodySpoolDirectory_(std::move(bodySpoolDirectory)), maxBodyBytes_(maxBodyBytes) {}
 HttpServer::~HttpServer() { stop(); }
@@ -144,9 +153,7 @@ bool HttpServer::start() {
     }
     constexpr std::size_t kMaxConcurrentConnections = 128;
     if (activeConnections_.load() >= kMaxConcurrentConnections) {
-      static const std::string busy =
-          "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 92\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n"
-          R"({"error":{"code":"SERVER_BUSY","message":"Too many concurrent requests.","trace_id":"srv"}})";
+      static const std::string busy = serverBusyResponse();
       ::send(client, busy.data(), static_cast<int>(busy.size()), 0);
       closeSocket(client);
       continue;
@@ -229,8 +236,13 @@ void HttpServer::serveConnection(std::uintptr_t rawSocket, std::string peerAddre
       if (!headerLine.empty() && headerLine.back() == '\r') headerLine.pop_back();
       const auto colon = headerLine.find(':');
       if (colon == std::string::npos) continue;
-      auto name = lower(headerLine.substr(0, colon));
-      while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
+      const auto rawName = headerLine.substr(0, colon);
+      if (rawName.empty() || std::any_of(rawName.begin(), rawName.end(), [](unsigned char character) { return std::isspace(character) != 0; })) {
+        sendError(400, "INVALID_HEADER_NAME", "HTTP header field names must not be empty or contain whitespace.");
+        closeSocket(socket);
+        return;
+      }
+      const auto name = lower(rawName);
       if (name == "transfer-encoding") seenTransferEncoding = true;
       if (name == "content-length") {
         if (seenContentLength) { sendError(400, "DUPLICATE_CONTENT_LENGTH", "Multiple Content-Length headers are not permitted."); closeSocket(socket); return; }

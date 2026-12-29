@@ -124,6 +124,57 @@ TEST_CASE("the HTTP adapter rejects duplicate Content-Length headers", "[integra
   REQUIRE(response.find("DUPLICATE_CONTENT_LENGTH") != std::string::npos);
 }
 
+TEST_CASE("the HTTP adapter rejects whitespace in header field names", "[integration][http][security]") {
+  edgefleet::web::HttpServer server("127.0.0.1", 0, [](const auto&) {
+    return edgefleet::web::HttpResponse{200, "application/json", "{}", {}};
+  });
+#ifdef _WIN32
+  WSADATA data{};
+  REQUIRE(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+#endif
+  std::atomic<bool> started{false};
+  std::thread serverThread([&] { started = server.start(); });
+  for (int attempt = 0; attempt < 100 && server.boundPort() == 0; ++attempt) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  REQUIRE(server.boundPort() != 0);
+  const auto sendRaw = [&](const std::string& requestText) {
+#ifdef _WIN32
+    const auto socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE(socket != INVALID_SOCKET);
+#else
+    const auto socket = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(socket >= 0);
+#endif
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(static_cast<unsigned short>(server.boundPort()));
+    REQUIRE(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
+    REQUIRE(::connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+    REQUIRE(::send(socket, requestText.data(), static_cast<int>(requestText.size()), 0) == static_cast<int>(requestText.size()));
+    std::string response;
+    char buffer[1024]{};
+    int received = 0;
+    while ((received = ::recv(socket, buffer, sizeof(buffer), 0)) > 0) response.append(buffer, received);
+#ifdef _WIN32
+    closesocket(socket);
+#else
+    close(socket);
+#endif
+    return response;
+  };
+  const auto trailingWs = sendRaw("GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length : 0\r\nConnection: close\r\n\r\n");
+  const auto leadingWs = sendRaw("GET /health HTTP/1.1\r\nHost: localhost\r\n Content-Length: 0\r\nConnection: close\r\n\r\n");
+#ifdef _WIN32
+  WSACleanup();
+#endif
+  server.stop();
+  serverThread.join();
+  REQUIRE(started);
+  REQUIRE(trailingWs.find("HTTP/1.1 400 Bad Request") != std::string::npos);
+  REQUIRE(trailingWs.find("INVALID_HEADER_NAME") != std::string::npos);
+  REQUIRE(leadingWs.find("HTTP/1.1 400 Bad Request") != std::string::npos);
+  REQUIRE(leadingWs.find("INVALID_HEADER_NAME") != std::string::npos);
+}
+
 TEST_CASE("the HTTP adapter spools large request bodies and enforces the transport ceiling", "[integration][http][security]") {
   const auto spoolDirectory = std::filesystem::temp_directory_path() / ("edgefleet-http-spool-" + edgefleet::shared::Uuid::generate().str());
   std::atomic<bool> spooled{false};

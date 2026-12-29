@@ -74,8 +74,25 @@ bool validPathSegmentToken(std::string_view value) {
   return true;
 }
 
-DeliveryResult classifyResponse(const shared::Result<shared::HttpClientResponse>& response) {
-  if (!response.ok()) return {DeliveryDisposition::retryable_failure, 0, response.error->code, {}, {}};
+bool isPermanentClientError(std::string_view code) {
+  return code == "SSRF_REDIRECT_REJECTED" ||
+         code == "UNSAFE_ADAPTER_URL" ||
+         code == "HTTP_CLIENT_HEADER_INVALID" ||
+         code == "HTTP_CLIENT_TIMEOUT_INVALID" ||
+         code == "HTTP_CLIENT_REQUEST_INVALID" ||
+         code == "HTTP_RESPONSE_TOO_LARGE" ||
+         code == "TLS_VALIDATION_FAILED";
+}
+
+}  // namespace
+
+DeliveryResult AdapterContract::classifyResponse(const shared::Result<shared::HttpClientResponse>& response) {
+  if (!response.ok()) {
+    const auto code = response.error->code;
+    const auto disposition = isPermanentClientError(code) ? DeliveryDisposition::permanent_failure
+                                                          : DeliveryDisposition::retryable_failure;
+    return {disposition, 0, code, {}, {}};
+  }
   const auto status = response.value->statusCode;
   if (isSuccess(status)) return {DeliveryDisposition::published, status, {}, {}, {}};
   if (status == 401 || status == 403) return {DeliveryDisposition::permanent_failure, status, "ADAPTER_UNAUTHORIZED", {}, {}};
@@ -83,8 +100,6 @@ DeliveryResult classifyResponse(const shared::Result<shared::HttpClientResponse>
   if (status >= 300 && status < 400) return {DeliveryDisposition::permanent_failure, status, "SSRF_REDIRECT_REJECTED", {}, {}};
   return {DeliveryDisposition::permanent_failure, status, "ADAPTER_REJECTED", {}, {}};
 }
-
-}  // namespace
 
 std::optional<AdapterType> adapterTypeFromString(const std::string& value) {
   if (value == "iot_rest_v1") return AdapterType::iot_rest_v1;

@@ -159,13 +159,13 @@ Result<HttpClientResponse> HttpClientPool::request(const HttpClientRequest& requ
   outgoing->setMethod(*method);
   outgoing->setPath(parsed->path);
   outgoing->setPathEncode(false);
-  // The embedded HTTP server closes each adapter connection after one response.
-  // Making that contract explicit also prevents Drogon's origin pool from
-  // reusing a socket that the peer has already closed.
-  outgoing->removeHeader("connection");
-  outgoing->addHeader("Connection", "close");
   if (!request.body.empty()) outgoing->setBody(request.body);
   for (const auto& [key, value] : request.headers) outgoing->addHeader(key, value);
+  // The embedded HTTP server closes each adapter connection after one response.
+  // Apply Connection: close after caller headers so callers cannot overwrite it,
+  // preventing Drogon's origin pool from reusing a socket the peer has closed.
+  outgoing->removeHeader("connection");
+  outgoing->addHeader("Connection", "close");
   const auto response = slot->client->sendRequest(outgoing, request.timeoutSeconds);
   if (response.first != drogon::ReqResult::Ok || !response.second) {
     const auto code = response.first == drogon::ReqResult::Timeout ? "HTTP_TIMEOUT" : response.first == drogon::ReqResult::InvalidCertificate ? "TLS_VALIDATION_FAILED" : response.first == drogon::ReqResult::HandshakeError ? "TLS_HANDSHAKE_FAILED" : "HTTP_TRANSPORT_FAILED";

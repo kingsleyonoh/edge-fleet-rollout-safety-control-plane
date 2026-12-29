@@ -66,6 +66,7 @@ std::unique_ptr<Adapter> createAdapter(const std::string& value);
 
 class AdapterContract {
  public:
+  static DeliveryResult classifyResponse(const shared::Result<shared::HttpClientResponse>& response);
   static DeliveryResult fixtureDelivery(const std::string& adapterType, const shared::Json& settings,
                                         const std::string& outboxId, int attemptCount);
   static DeliveryResult liveDelivery(const std::string& adapterType, const std::string& endpoint, const std::string& apiKey,
