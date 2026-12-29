@@ -65,11 +65,41 @@ HttpRequest parseRequest(const std::string& raw) {
   return request;
 }
 
+bool hasHeaderControlChars(std::string_view value) {
+  for (const auto character : value) {
+    if (character == '\r' || character == '\n' || character == '\0') return true;
+  }
+  return false;
+}
+
+void setSocketTimeouts(SocketType socket, int seconds) {
+#ifdef _WIN32
+  DWORD timeoutMs = static_cast<DWORD>(seconds * 1000);
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+#else
+  timeval timeout{};
+  timeout.tv_sec = seconds;
+  timeout.tv_usec = 0;
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+#endif
+}
+
 std::string reason(int status) {
   switch (status) { case 200: return "OK"; case 201: return "Created"; case 202: return "Accepted"; case 204: return "No Content"; case 206: return "Partial Content"; case 301: return "Moved Permanently"; case 302: return "Found"; case 400: return "Bad Request"; case 401: return "Unauthorized"; case 403: return "Forbidden"; case 404: return "Not Found"; case 405: return "Method Not Allowed"; case 409: return "Conflict"; case 413: return "Payload Too Large"; case 416: return "Range Not Satisfiable"; case 422: return "Unprocessable Entity"; case 429: return "Too Many Requests"; case 500: return "Internal Server Error"; case 503: return "Service Unavailable"; case 507: return "Insufficient Storage"; default: return "Internal Server Error"; }
 }
 
 }  // namespace
+
+std::string serverBusyResponse() {
+  static constexpr std::string_view kBody =
+      R"({"error":{"code":"SERVER_BUSY","message":"Too many concurrent requests.","trace_id":"srv"}})";
+  return "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " +
+         std::to_string(kBody.size()) +
+         "\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n" +
+         std::string(kBody);
+}
 
 HttpServer::HttpServer(std::string host, int port, RequestHandler handler, std::string bodySpoolDirectory, std::size_t maxBodyBytes)
     : host_(std::move(host)), port_(port), handler_(std::move(handler)), bodySpoolDirectory_(std::move(bodySpoolDirectory)), maxBodyBytes_(maxBodyBytes) {}
@@ -113,14 +143,35 @@ bool HttpServer::start() {
     const void* peerBytes = peer.ss_family == AF_INET ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in*>(&peer)->sin_addr) : static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_addr);
     const auto peerAddress = inet_ntop(peer.ss_family, peerBytes, peerText, sizeof(peerText)) == nullptr ? std::string("unknown") : std::string(peerText);
     std::lock_guard lock(clientsMutex_);
-    clientThreads_.emplace_back(&HttpServer::serveConnection, this, static_cast<std::uintptr_t>(client), peerAddress);
+    for (auto iterator = clientThreads_.begin(); iterator != clientThreads_.end();) {
+      if (iterator->finished && iterator->finished->load()) {
+        if (iterator->thread.joinable()) iterator->thread.join();
+        iterator = clientThreads_.erase(iterator);
+      } else {
+        ++iterator;
+      }
+    }
+    constexpr std::size_t kMaxConcurrentConnections = 128;
+    if (activeConnections_.load() >= kMaxConcurrentConnections) {
+      static const std::string busy = serverBusyResponse();
+      ::send(client, busy.data(), static_cast<int>(busy.size()), 0);
+      closeSocket(client);
+      continue;
+    }
+    ++activeConnections_;
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    clientThreads_.push_back({std::thread([this, clientSocket = static_cast<std::uintptr_t>(client), peerAddress, finished] {
+      serveConnection(clientSocket, peerAddress);
+      --activeConnections_;
+      finished->store(true);
+    }), finished});
   }
   closeSocket(socket);
   listenSocket_.store(0);
   boundPort_ = 0;
   {
     std::lock_guard lock(clientsMutex_);
-    for (auto& clientThread : clientThreads_) if (clientThread.joinable()) clientThread.join();
+    for (auto& clientThread : clientThreads_) if (clientThread.thread.joinable()) clientThread.thread.join();
     clientThreads_.clear();
   }
 #ifdef _WIN32
@@ -146,6 +197,7 @@ void HttpServer::stop() {
 
 void HttpServer::serveConnection(std::uintptr_t rawSocket, std::string peerAddress) {
   const auto socket = static_cast<SocketType>(rawSocket);
+  setSocketTimeouts(socket, 30);
   std::string input;
   std::array<char, 8192> buffer{};
   const auto sendAll = [socket](const std::string& value) {
@@ -173,17 +225,37 @@ void HttpServer::serveConnection(std::uintptr_t rawSocket, std::string peerAddre
   const auto bodyStart = separator + 4;
   const auto headerText = input.substr(0, separator);
   std::size_t expectedBody = 0;
-  const auto lowerHeader = lower(headerText);
-  const auto marker = lowerHeader.find("content-length:");
-  if (marker != std::string::npos) {
-    const auto lineEnd = headerText.find('\n', marker);
-    auto value = headerText.substr(marker + 15, lineEnd == std::string::npos ? std::string::npos : lineEnd - marker - 15);
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
-    const auto result = std::from_chars(value.data(), value.data() + value.size(), expectedBody);
-    if (result.ec != std::errc{} || result.ptr != value.data() + value.size()) { sendError(400, "INVALID_CONTENT_LENGTH", "Content-Length must be a valid non-negative integer."); closeSocket(socket); return; }
+  bool seenContentLength = false;
+  bool seenTransferEncoding = false;
+  {
+    std::istringstream headerStream(headerText);
+    std::string headerLine;
+    // Skip request line.
+    std::getline(headerStream, headerLine);
+    while (std::getline(headerStream, headerLine)) {
+      if (!headerLine.empty() && headerLine.back() == '\r') headerLine.pop_back();
+      const auto colon = headerLine.find(':');
+      if (colon == std::string::npos) continue;
+      const auto rawName = headerLine.substr(0, colon);
+      if (rawName.empty() || std::any_of(rawName.begin(), rawName.end(), [](unsigned char character) { return std::isspace(character) != 0; })) {
+        sendError(400, "INVALID_HEADER_NAME", "HTTP header field names must not be empty or contain whitespace.");
+        closeSocket(socket);
+        return;
+      }
+      const auto name = lower(rawName);
+      if (name == "transfer-encoding") seenTransferEncoding = true;
+      if (name == "content-length") {
+        if (seenContentLength) { sendError(400, "DUPLICATE_CONTENT_LENGTH", "Multiple Content-Length headers are not permitted."); closeSocket(socket); return; }
+        seenContentLength = true;
+        auto value = headerLine.substr(colon + 1);
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), expectedBody);
+        if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size()) { sendError(400, "INVALID_CONTENT_LENGTH", "Content-Length must be a valid non-negative integer."); closeSocket(socket); return; }
+      }
+    }
   }
-  if (lowerHeader.find("transfer-encoding:") != std::string::npos) { sendError(400, "UNSUPPORTED_TRANSFER_ENCODING", "Chunked request bodies are not supported; send Content-Length."); closeSocket(socket); return; }
+  if (seenTransferEncoding) { sendError(400, "UNSUPPORTED_TRANSFER_ENCODING", "Chunked request bodies are not supported; send Content-Length."); closeSocket(socket); return; }
   if (expectedBody > maxBodyBytes_) { sendError(413, "REQUEST_BODY_TOO_LARGE", "The request body exceeds the configured limit."); closeSocket(socket); return; }
   std::filesystem::path spoolPath;
   const auto cleanupSpool = [&] { if (!spoolPath.empty()) { std::error_code error; std::filesystem::remove(spoolPath, error); } };
@@ -246,7 +318,24 @@ void HttpServer::serveConnection(std::uintptr_t rawSocket, std::string peerAddre
   response.headers["Referrer-Policy"] = "no-referrer";
   std::ostringstream output;
   output << "HTTP/1.1 " << response.status << " " << reason(response.status) << "\r\n";
-  for (const auto& [key, value] : response.headers) output << key << ": " << value << "\r\n";
+  for (const auto& [key, value] : response.headers) {
+    if (key.empty() || hasHeaderControlChars(key)) continue;
+    if (hasHeaderControlChars(value)) {
+      // Allow explicit multi-cookie Set-Cookie emitted by ControlPlane::handle only when strictly "\r\nSet-Cookie: ".
+      if (lower(key) == "set-cookie" && value.find('\0') == std::string::npos) {
+        std::size_t pos = 0;
+        while (pos <= value.size()) {
+          const auto next = value.find("\r\nSet-Cookie: ", pos);
+          const auto part = next == std::string::npos ? value.substr(pos) : value.substr(pos, next - pos);
+          if (!hasHeaderControlChars(part)) output << key << ": " << part << "\r\n";
+          if (next == std::string::npos) break;
+          pos = next + 14;
+        }
+      }
+      continue;
+    }
+    output << key << ": " << value << "\r\n";
+  }
   output << "\r\n";
   if (!sendAll(output.str())) { closeSocket(socket); return; }
   if (response.bodyFilePath.empty()) {

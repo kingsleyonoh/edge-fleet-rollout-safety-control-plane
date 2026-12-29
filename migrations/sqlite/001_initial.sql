@@ -196,9 +196,11 @@ CREATE INDEX IF NOT EXISTS idx_releases_tenant_status ON releases(tenant_id,stat
 CREATE INDEX IF NOT EXISTS idx_memberships_tenant_release_ordinal ON release_memberships(tenant_id,release_id,cohort_ordinal);
 CREATE INDEX IF NOT EXISTS idx_stages_tenant_release_status ON release_stages(tenant_id,release_id,status,ordinal);
 CREATE INDEX IF NOT EXISTS idx_assignments_tenant_release_state ON release_assignments(tenant_id,release_id,state,desired_generation);
+CREATE INDEX IF NOT EXISTS idx_assignments_tenant_device_state ON release_assignments(tenant_id,device_id,state,desired_generation);
 CREATE INDEX IF NOT EXISTS idx_commands_tenant_device_expiry ON rollout_commands(tenant_id,device_id,expires_at,issued_at);
 CREATE INDEX IF NOT EXISTS idx_reports_tenant_release_received ON device_reports(tenant_id,release_id,server_received_at);
 CREATE INDEX IF NOT EXISTS idx_health_samples_tenant_release_observed ON health_samples(tenant_id,release_id,observed_at,freshness_state);
+CREATE INDEX IF NOT EXISTS idx_health_samples_tenant_release_stage_metric ON health_samples(tenant_id,release_id,stage_id,metric_name,freshness_state,observed_at);
 CREATE INDEX IF NOT EXISTS idx_gate_evaluations_tenant_release_evaluated ON health_gate_evaluations(tenant_id,release_id,evaluated_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_tenant_status_expiry ON approval_requests(tenant_id,status,expires_at,release_id);
 CREATE INDEX IF NOT EXISTS idx_simulations_tenant_status_lease ON simulation_runs(tenant_id,status,lease_expires_at,created_at);

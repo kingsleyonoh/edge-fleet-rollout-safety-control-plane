@@ -5,6 +5,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 #include "shared/canonical_json.hpp"
@@ -13,8 +14,15 @@
 namespace edgefleet::infrastructure {
 namespace {
 
-void bindParams(sqlite3_stmt* statement, const std::vector<std::string>& params) {
-  for (std::size_t index = 0; index < params.size(); ++index) sqlite3_bind_text(statement, static_cast<int>(index + 1), params[index].c_str(), -1, SQLITE_TRANSIENT);
+bool bindParams(sqlite3_stmt* statement, const std::vector<std::string>& params) {
+  for (std::size_t index = 0; index < params.size(); ++index) {
+    if (params[index].size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return false;
+    if (sqlite3_bind_text(statement, static_cast<int>(index + 1), params[index].data(),
+                          static_cast<int>(params[index].size()), SQLITE_TRANSIENT) != SQLITE_OK) {
+      return false;
+    }
+  }
+  return true;
 }
 
 shared::Json readColumn(sqlite3_stmt* statement, int column) {
@@ -22,7 +30,12 @@ shared::Json readColumn(sqlite3_stmt* statement, int column) {
     case SQLITE_INTEGER: return sqlite3_column_int64(statement, column);
     case SQLITE_FLOAT: return sqlite3_column_double(statement, column);
     case SQLITE_NULL: return nullptr;
-    default: return reinterpret_cast<const char*>(sqlite3_column_text(statement, column));
+    default: {
+      const auto* text = sqlite3_column_text(statement, column);
+      if (text == nullptr) return std::string{};
+      const auto bytes = sqlite3_column_bytes(statement, column);
+      return bytes <= 0 ? std::string{} : std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
+    }
   }
 }
 
@@ -45,8 +58,17 @@ bool SqliteStorage::open() {
   if (db_ != nullptr) return true;
   const auto parent = std::filesystem::path(path_).parent_path();
   if (!parent.empty()) std::filesystem::create_directories(parent);
-  if (sqlite3_open(path_.c_str(), &db_) != SQLITE_OK) { setError(sqlite3_errmsg(db_)); return false; }
-  if (sqlite3_busy_timeout(db_, busyTimeoutMs_) != SQLITE_OK) { setError(sqlite3_errmsg(db_)); return false; }
+  if (sqlite3_open(path_.c_str(), &db_) != SQLITE_OK) {
+    setError(db_ == nullptr ? "SQLite allocation failed" : sqlite3_errmsg(db_));
+    if (db_ != nullptr) { sqlite3_close(db_); db_ = nullptr; }
+    return false;
+  }
+  if (sqlite3_busy_timeout(db_, busyTimeoutMs_) != SQLITE_OK) {
+    setError(sqlite3_errmsg(db_));
+    sqlite3_close(db_);
+    db_ = nullptr;
+    return false;
+  }
   return executeUnlocked("PRAGMA foreign_keys = ON", {}) && executeUnlocked("PRAGMA journal_mode = WAL", {});
 }
 
@@ -61,6 +83,7 @@ bool SqliteStorage::migrate(const std::string& directory) {
   std::sort(files.begin(), files.end());
   for (const auto& file : files) {
     std::ifstream stream(file);
+    if (!stream.is_open()) { setError("migration file could not be opened"); return false; }
     std::stringstream content;
     content << stream.rdbuf();
     char* error = nullptr;
@@ -97,7 +120,7 @@ void SqliteStorage::setError(std::string message) const { lastError_ = std::move
 bool SqliteStorage::executeUnlocked(const std::string& sql, const std::vector<std::string>& params) {
   sqlite3_stmt* statement = nullptr;
   if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) { setError(sqlite3_errmsg(db_)); return false; }
-  bindParams(statement, params);
+  if (!bindParams(statement, params)) { setError("failed to bind SQL parameter"); sqlite3_finalize(statement); return false; }
   const auto result = sqlite3_step(statement);
   if (result != SQLITE_DONE && result != SQLITE_ROW) setError(sqlite3_errmsg(db_));
   sqlite3_finalize(statement);
@@ -107,12 +130,18 @@ bool SqliteStorage::executeUnlocked(const std::string& sql, const std::vector<st
 std::vector<shared::Json> SqliteStorage::queryUnlocked(const std::string& sql, const std::vector<std::string>& params) const {
   sqlite3_stmt* statement = nullptr;
   if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &statement, nullptr) != SQLITE_OK) { setError(sqlite3_errmsg(db_)); return {}; }
-  bindParams(statement, params);
+  if (!bindParams(statement, params)) { setError("failed to bind SQL parameter"); sqlite3_finalize(statement); return {}; }
   std::vector<shared::Json> rows;
-  while (sqlite3_step(statement) == SQLITE_ROW) {
+  int stepResult = SQLITE_OK;
+  while ((stepResult = sqlite3_step(statement)) == SQLITE_ROW) {
     shared::Json row = shared::Json::object();
     for (int column = 0; column < sqlite3_column_count(statement); ++column) row[sqlite3_column_name(statement, column)] = readColumn(statement, column);
     rows.push_back(std::move(row));
+  }
+  if (stepResult != SQLITE_DONE) {
+    setError(sqlite3_errmsg(db_));
+    sqlite3_finalize(statement);
+    return {};
   }
   sqlite3_finalize(statement);
   return rows;
@@ -242,9 +271,16 @@ shared::Json SqliteStorage::verifyEvidence(const std::string& tenantId) const {
   std::lock_guard lock(mutex_); const auto rows = queryUnlocked("SELECT id,sequence_no,tenant_id,aggregate_type,aggregate_id,event_type,actor_type,actor_id,payload_json,occurred_at,trace_id,previous_hash,event_hash FROM evidence_events WHERE tenant_id=? ORDER BY sequence_no", {tenantId});
   std::string previous(64, '0'); int broken = 0; long long checked = 0;
   for (const auto& row : rows) {
-    const auto event = shared::Json{{"id", row.at("id")}, {"sequence_no", row.at("sequence_no")}, {"tenant_id", row.at("tenant_id")}, {"aggregate_type", row.at("aggregate_type")}, {"aggregate_id", row.at("aggregate_id")}, {"event_type", row.at("event_type")}, {"actor_type", row.at("actor_type")}, {"actor_id", row.at("actor_id")}, {"payload", shared::Json::parse(row.at("payload_json").get<std::string>())}, {"occurred_at", row.at("occurred_at")}, {"trace_id", row.at("trace_id")}, {"previous_hash", row.at("previous_hash")}};
-    const auto expected = shared::DigestService::sha256Hex(shared::CanonicalJson::serialize(event));
     ++checked;
+    shared::Json payload;
+    try {
+      payload = shared::Json::parse(row.at("payload_json").get<std::string>());
+    } catch (const std::exception&) {
+      broken = static_cast<int>(row.at("sequence_no"));
+      break;
+    }
+    const auto event = shared::Json{{"id", row.at("id")}, {"sequence_no", row.at("sequence_no")}, {"tenant_id", row.at("tenant_id")}, {"aggregate_type", row.at("aggregate_type")}, {"aggregate_id", row.at("aggregate_id")}, {"event_type", row.at("event_type")}, {"actor_type", row.at("actor_type")}, {"actor_id", row.at("actor_id")}, {"payload", std::move(payload)}, {"occurred_at", row.at("occurred_at")}, {"trace_id", row.at("trace_id")}, {"previous_hash", row.at("previous_hash")}};
+    const auto expected = shared::DigestService::sha256Hex(shared::CanonicalJson::serialize(event));
     if (row.at("previous_hash") != previous || row.at("event_hash") != expected) { broken = static_cast<int>(row.at("sequence_no")); break; }
     previous = row.at("event_hash");
   }

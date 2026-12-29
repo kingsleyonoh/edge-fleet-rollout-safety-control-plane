@@ -194,9 +194,25 @@ std::string htmlEscape(std::string value) {
   return escaped;
 }
 
+constexpr std::size_t kMaxJsonBodyBytes = 2ULL * 1024ULL * 1024ULL;
+
+std::optional<int> parseStrictInt(std::string_view text) {
+  if (text.empty()) return std::nullopt;
+  int value = 0;
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return std::nullopt;
+  return value;
+}
+
 Json parseBody(const HttpRequest& request) {
-  if (!request.body.empty()) return Json::parse(request.body);
+  if (!request.body.empty()) {
+    if (request.body.size() > kMaxJsonBodyBytes) throw std::length_error("request body exceeds JSON limit");
+    return Json::parse(request.body);
+  }
   if (request.bodyFilePath.empty()) return Json::object();
+  std::error_code fileError;
+  const auto size = std::filesystem::file_size(request.bodyFilePath, fileError);
+  if (fileError || size > kMaxJsonBodyBytes) throw std::length_error("request body exceeds JSON limit");
   std::ifstream input(request.bodyFilePath, std::ios::binary);
   if (!input.is_open()) throw std::runtime_error("request body spool is unavailable");
   return Json::parse(std::string{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()});
@@ -459,8 +475,8 @@ ControlPlane::AuthResult ControlPlane::authenticate(const HttpRequest& request) 
       const auto device = storage_->query("SELECT tenant_id,device_secret_hash,device_key_version,lifecycle_status FROM devices WHERE id=?", {deviceId});
       const auto expectedSignature = shared::DigestService::hmacSha256Hex(deviceSecret, request.method + " " + pathOnly(request.target) + " " + deviceSequence + " " + requestBodyDigest(request));
       const auto lifecycle = device.empty() ? std::string{} : device.front().value("lifecycle_status", std::string{});
-      int presentedVersion = 0;
-      try { presentedVersion = std::stoi(keyVersion); } catch (const std::exception&) { presentedVersion = -1; }
+      const auto parsedVersion = parseStrictInt(keyVersion);
+      const int presentedVersion = parsedVersion.value_or(-1);
       std::string storedHash;
       if (!device.empty() && device.front().value("device_key_version", 0) == presentedVersion) storedHash = device.front().value("device_secret_hash", std::string{});
       if (storedHash.empty() && !device.empty()) {
@@ -498,7 +514,11 @@ ControlPlane::AuthResult ControlPlane::authenticate(const HttpRequest& request) 
         result.context.role = shared::Role::viewer;
         const auto principal = storage_->query("SELECT t.display_name,COALESCE(c.role,'admin') AS role FROM browser_sessions s JOIN tenants t ON t.id=s.tenant_id LEFT JOIN operator_credentials c ON c.id=s.actor_id WHERE s.token_hash=?", {shared::DigestService::sha256Hex(credential)});
         if (!principal.empty()) { result.principal = principal.front(); result.context.role = shared::roleFromString(principal.front().value("role", "viewer")).value_or(shared::Role::viewer); }
-        else { result.principal = storage_->query("SELECT display_name,'admin' AS role FROM tenants WHERE id=?", {result.context.tenantId}).empty() ? Json::object() : storage_->query("SELECT display_name,'admin' AS role FROM tenants WHERE id=?", {result.context.tenantId}).front(); result.context.role = shared::Role::admin; }
+        else {
+          const auto tenantRows = storage_->query("SELECT display_name,'admin' AS role FROM tenants WHERE id=?", {result.context.tenantId});
+          result.principal = tenantRows.empty() ? Json::object() : tenantRows.front();
+          result.context.role = shared::Role::admin;
+        }
         result.context.authenticated = true;
         return result;
       }
@@ -596,6 +616,13 @@ std::optional<HttpResponse> ControlPlane::rateLimit(const HttpRequest& request, 
       if (now - iterator->second.windowStarted >= std::chrono::hours(1)) iterator = rateLimits_.erase(iterator);
       else ++iterator;
     }
+    if (rateLimits_.size() > 8192) {
+      auto oldest = rateLimits_.begin();
+      for (auto iterator = rateLimits_.begin(); iterator != rateLimits_.end(); ++iterator) {
+        if (iterator->second.windowStarted < oldest->second.windowStarted) oldest = iterator;
+      }
+      rateLimits_.erase(oldest);
+    }
   }
   return std::nullopt;
 }
@@ -670,7 +697,16 @@ HttpResponse ControlPlane::handle(const HttpRequest& request) {
   if (const auto limited = rateLimit(request, auth); limited.has_value()) return *limited;
   if (path.starts_with("/app") && !auth.context.authenticated) return htmlRoute(request, auth);
   const auto sessionToken = cookie(request, "edgefleet_session");
-  if (!sessionToken.empty() && isMutation(request.method) && header(request, "x-csrf-token") != shared::DigestService::hmacSha256Hex(config_.sessionEncryptionKey, sessionToken)) return errorResponse(403, "CSRF_REQUIRED", "A valid CSRF token is required for browser mutations.", auth.traceId);
+  if (!sessionToken.empty() && isMutation(request.method)) {
+    const auto expectedCsrf = shared::DigestService::hmacSha256Hex(config_.sessionEncryptionKey, sessionToken);
+    if (expectedCsrf.empty() || !shared::DigestService::constantTimeEqual(header(request, "x-csrf-token"), expectedCsrf)) {
+      return errorResponse(403, "CSRF_REQUIRED", "A valid CSRF token is required for browser mutations.", auth.traceId);
+    }
+  }
+  const auto effectiveBodySize = request.bodySize == 0 ? request.body.size() : request.bodySize;
+  if (isMutation(request.method) && path != "/api/artifacts" && effectiveBodySize > kMaxJsonBodyBytes) {
+    return errorResponse(413, "REQUEST_BODY_TOO_LARGE", "JSON request bodies are limited to 2 MiB.", auth.traceId);
+  }
   if (path == "/auth/session" && (request.method == "POST" || request.method == "DELETE")) {
     if (!auth.context.authenticated) return errorResponse(401, "UNAUTHENTICATED", "A valid API key or browser session is required.", auth.traceId);
     if (request.method == "DELETE") {
@@ -679,7 +715,10 @@ HttpResponse ControlPlane::handle(const HttpRequest& request) {
     }
     const auto token = shared::DigestService::randomToken(32);
     const auto csrfToken = shared::DigestService::hmacSha256Hex(config_.sessionEncryptionKey, token);
-    if (!storage_->execute("INSERT INTO browser_sessions(id,tenant_id,actor_id,token_hash,expires_at,created_at) VALUES(?,?,?, ?,datetime('now','+8 hours'),datetime('now'))", {shared::Uuid::generate().str(), auth.context.tenantId, auth.context.actorId, shared::DigestService::sha256Hex(token)})) return errorResponse(409, "SESSION_CREATE_FAILED", storage_->lastError(), auth.traceId);
+    if (!storage_->execute("INSERT INTO browser_sessions(id,tenant_id,actor_id,token_hash,expires_at,created_at) VALUES(?,?,?, ?,datetime('now','+8 hours'),datetime('now'))", {shared::Uuid::generate().str(), auth.context.tenantId, auth.context.actorId, shared::DigestService::sha256Hex(token)})) {
+      shared::Logger::event("error", "session.create_failed", {{"trace_id", auth.traceId}});
+      return errorResponse(409, "SESSION_CREATE_FAILED", "The browser session could not be created.", auth.traceId);
+    }
     return {204, "application/json", "", {{"Set-Cookie", "edgefleet_session=" + token + "; Max-Age=28800; HttpOnly;" + std::string(config_.environment == "production" ? " Secure;" : "") + " SameSite=Strict; Path=/\r\nSet-Cookie: edgefleet_csrf=" + csrfToken + "; Max-Age=28800;" + std::string(config_.environment == "production" ? " Secure;" : "") + " SameSite=Strict; Path=/"}, {"X-CSRF-Token", csrfToken}}};
   }
   if ((path == "/api/setup" || path == "/api/tenants/register") && request.method == "POST") {
@@ -705,7 +744,10 @@ HttpResponse ControlPlane::handle(const HttpRequest& request) {
         return true;
       });
       if (!created) tenant.reset();
-      if (!tenant.has_value()) return errorResponse(409, "TENANT_CREATE_FAILED", storage_->lastError(), shared::Uuid::generate().str());
+      if (!tenant.has_value()) {
+        shared::Logger::event("error", "tenant.create_failed", {{"trace_id", auth.traceId}});
+        return errorResponse(409, "TENANT_CREATE_FAILED", "The tenant could not be registered.", auth.traceId);
+      }
       return jsonResponse(201, {{"tenant", *tenant}, {"api_key", apiKey(prefix, secret)}, {"warning", "Store this API key now. The secret is not shown again."}});
     } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", shared::Uuid::generate().str()); }
   }
@@ -783,7 +825,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
     }
     if (parts.size() == 2 && request.method == "POST") {
       if (!web::requireRole(auth.context, "fleets", "write")) return errorResponse(403, "FORBIDDEN", "Fleet write permission is required.", traceId);
-      try { const auto body = parseBody(request); const auto schema = body.value("label_schema", Json::object()); if (!validLabelSchema(schema)) return errorResponse(422, "INVALID_LABEL_SCHEMA", "label_schema must be an object with bounded string keys and string or enum rules.", traceId); const auto fleet = storage_->createFleet(auth.context.tenantId, body.value("slug", "fleet-" + shared::Uuid::generate().str().substr(0, 8)), body.value("name", "Fleet"), body.value("environment", "development"), schema); if (!fleet.has_value()) return errorResponse(409, "FLEET_CREATE_FAILED", storage_->lastError(), traceId); return jsonResponse(201, *fleet); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
+      try { const auto body = parseBody(request); const auto schema = body.value("label_schema", Json::object()); if (!validLabelSchema(schema)) return errorResponse(422, "INVALID_LABEL_SCHEMA", "label_schema must be an object with bounded string keys and string or enum rules.", traceId); const auto fleet = storage_->createFleet(auth.context.tenantId, body.value("slug", "fleet-" + shared::Uuid::generate().str().substr(0, 8)), body.value("name", "Fleet"), body.value("environment", "development"), schema); if (!fleet.has_value()) return errorResponse(409, "FLEET_CREATE_FAILED", "The fleet could not be created.", traceId); return jsonResponse(201, *fleet); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
     }
     if (parts.size() == 3) {
       const auto fleet = storage_->getFleet(auth.context.tenantId, parts[2]);
@@ -812,7 +854,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
     if (parts.size() == 4 && parts[3] == "devices" && request.method == "GET") { if (!web::requireRole(auth.context, "devices", "read")) return errorResponse(403, "FORBIDDEN", "Device read permission is required.", traceId); return jsonResponse(200, {{"items", storage_->listDevices(auth.context.tenantId, parts[2])}}); }
     if (parts.size() == 4 && parts[3] == "devices" && request.method == "POST") {
       if (!web::requireRole(auth.context, "devices", "write")) return errorResponse(403, "FORBIDDEN", "Device write permission is required.", traceId);
-      try { const auto body = parseBody(request); const auto fleet = storage_->getFleet(auth.context.tenantId, parts[2]); if (!fleet.has_value()) return errorResponse(404, "NOT_FOUND", "Fleet not found.", traceId); const auto labels = body.value("labels", Json::object()); const auto schema = Json::parse(fleet->value("label_schema_json", "{}")); if (!validLabels(labels)) return errorResponse(422, "INVALID_LABELS", "Device labels must be a string-valued object with at most 50 entries.", traceId); if (!labelsFitSchema(labels, schema)) return errorResponse(422, "LABEL_SCHEMA_MISMATCH", "Device labels do not match the fleet label schema.", traceId); if (body.value("stable_key", "").empty() || body.value("hardware_model", "").empty() || body.value("architecture", "").empty()) return errorResponse(422, "INVALID_DEVICE", "stable_key, hardware_model, and architecture are required.", traceId); const auto secret = body.value("device_secret", secretFor("device")); const auto device = storage_->createDevice(auth.context.tenantId, parts[2], body, shared::DigestService::sha256Hex(secret)); if (!device.has_value()) return errorResponse(409, "DEVICE_CREATE_FAILED", storage_->lastError(), traceId); auto result = *device; result["device_secret"] = secret; return jsonResponse(201, result); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
+      try { const auto body = parseBody(request); const auto fleet = storage_->getFleet(auth.context.tenantId, parts[2]); if (!fleet.has_value()) return errorResponse(404, "NOT_FOUND", "Fleet not found.", traceId); const auto labels = body.value("labels", Json::object()); const auto schema = Json::parse(fleet->value("label_schema_json", "{}")); if (!validLabels(labels)) return errorResponse(422, "INVALID_LABELS", "Device labels must be a string-valued object with at most 50 entries.", traceId); if (!labelsFitSchema(labels, schema)) return errorResponse(422, "LABEL_SCHEMA_MISMATCH", "Device labels do not match the fleet label schema.", traceId); if (body.value("stable_key", "").empty() || body.value("hardware_model", "").empty() || body.value("architecture", "").empty()) return errorResponse(422, "INVALID_DEVICE", "stable_key, hardware_model, and architecture are required.", traceId); const auto secret = body.value("device_secret", secretFor("device")); const auto device = storage_->createDevice(auth.context.tenantId, parts[2], body, shared::DigestService::sha256Hex(secret)); if (!device.has_value()) return errorResponse(409, "DEVICE_CREATE_FAILED", "The device could not be registered.", traceId); auto result = *device; result["device_secret"] = secret; return jsonResponse(201, result); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
     }
   }
   if (parts.size() >= 2 && parts[0] == "api" && (parts[1] == "operator-credentials" || parts[1] == "credentials")) {
@@ -830,7 +872,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
         const auto secret = secretFor(prefix);
         const auto credentialHash = shared::DigestService::argon2idHash(secret);
         const bool created = !credentialHash.empty() && storage_->execute("INSERT INTO operator_credentials(id,tenant_id,label,role,key_prefix,key_hash,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,NULLIF(?,'') ,datetime('now'),datetime('now'))", {shared::Uuid::generate().str(), auth.context.tenantId, body.value("label", role), role, prefix, credentialHash, body.value("expires_at", "")});
-        if (!created) return errorResponse(409, "CREDENTIAL_CREATE_FAILED", storage_->lastError(), traceId);
+        if (!created) return errorResponse(409, "CREDENTIAL_CREATE_FAILED", "The operator credential could not be created.", traceId);
         return jsonResponse(201, {{"label", body.value("label", role)}, {"role", role}, {"api_key", apiKey(prefix, secret)}, {"warning", "Store this API key now. The secret is not shown again."}});
       } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
     }
@@ -857,7 +899,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
       const auto key = domain::ArtifactSigner::generateKeyPair();
       if (!key.ok()) return errorResponse(key.error->status, key.error->code, key.error->message, traceId);
       const auto id = shared::Uuid::generate().str();
-      if (!storage_->execute("INSERT INTO artifact_signing_keys(id,tenant_id,name,algorithm,public_key_pem,fingerprint_sha256,created_by_actor_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,datetime('now'),datetime('now'))", {id, auth.context.tenantId, "key-" + id.substr(0, 8), "ed25519", key.value->publicKeyPem, key.value->fingerprintSha256, auth.context.actorId})) return errorResponse(409, "KEY_CREATE_FAILED", storage_->lastError(), traceId);
+      if (!storage_->execute("INSERT INTO artifact_signing_keys(id,tenant_id,name,algorithm,public_key_pem,fingerprint_sha256,created_by_actor_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,datetime('now'),datetime('now'))", {id, auth.context.tenantId, "key-" + id.substr(0, 8), "ed25519", key.value->publicKeyPem, key.value->fingerprintSha256, auth.context.actorId})) return errorResponse(409, "KEY_CREATE_FAILED", "The artifact signing key could not be stored.", traceId);
       return jsonResponse(201, {{"id", id}, {"algorithm", "ed25519"}, {"fingerprint_sha256", key.value->fingerprintSha256}, {"public_key_pem", key.value->publicKeyPem}, {"private_key_pem", key.value->privateKeyPem}, {"warning", "Store the private key outside the control plane. It is shown once."}});
     }
     if (parts.size() == 4 && parts[3] == "retire" && request.method == "POST") {
@@ -977,7 +1019,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
         }
         const auto id = shared::Uuid::generate().str();
         const bool created = storage_->execute("INSERT INTO artifacts(id,tenant_id,name,version,hardware_model,architecture,status,file_name,storage_key,size_bytes,sha256_digest,manifest_json,signature,signature_key_id,created_by_actor_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'),datetime('now'))", {id, auth.context.tenantId, name, version, hardwareModel, architecture, "ready", safeFileName(body.value("file_name", "manifest.json")), destination.string(), std::to_string(contentSize), digest, manifestJson, signature, keyId, auth.context.actorId});
-        return created ? jsonResponse(201, storage_->query("SELECT id,name,version,hardware_model,architecture,status,file_name,size_bytes,sha256_digest,manifest_json,signature,signature_key_id,created_at,updated_at FROM artifacts WHERE tenant_id=? AND id=?", {auth.context.tenantId, id}).front()) : errorResponse(409, "ARTIFACT_CREATE_FAILED", storage_->lastError(), traceId);
+        return created ? jsonResponse(201, storage_->query("SELECT id,name,version,hardware_model,architecture,status,file_name,size_bytes,sha256_digest,manifest_json,signature,signature_key_id,created_at,updated_at FROM artifacts WHERE tenant_id=? AND id=?", {auth.context.tenantId, id}).front()) : errorResponse(409, "ARTIFACT_CREATE_FAILED", "The artifact record could not be created.", traceId);
       } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
     }
     if (parts.size() == 3 && request.method == "GET") {
@@ -1017,7 +1059,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
       std::uintmax_t start = 0;
       std::uintmax_t end = fileSize == 0 ? 0 : fileSize - 1;
       int status = 200;
-      std::map<std::string, std::string> responseHeaders{{"ETag", "\"" + artifact.front().at("sha256_digest").get<std::string>() + "\""}, {"X-Artifact-SHA256", artifact.front().at("sha256_digest").get<std::string>()}, {"Content-Disposition", "attachment; filename=\"" + artifact.front().at("file_name").get<std::string>() + "\""}, {"Accept-Ranges", "bytes"}};
+      std::map<std::string, std::string> responseHeaders{{"ETag", "\"" + artifact.front().at("sha256_digest").get<std::string>() + "\""}, {"X-Artifact-SHA256", artifact.front().at("sha256_digest").get<std::string>()}, {"Content-Disposition", "attachment; filename=\"" + safeFileName(artifact.front().at("file_name").get<std::string>()) + "\""}, {"Accept-Ranges", "bytes"}};
       const auto range = header(request, "range");
       if (range.starts_with("bytes=")) {
         try {
@@ -1027,12 +1069,18 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
           const auto startText = range.substr(6, dash - 6);
           const auto endText = range.substr(dash + 1);
           if (startText.empty()) {
-            const auto suffix = std::stoull(endText);
-            if (suffix == 0) return errorResponse(416, "RANGE_NOT_SATISFIABLE", "The requested artifact range is invalid.", traceId);
-            start = suffix >= fileSize ? 0 : fileSize - suffix;
+            const auto suffixValue = parseByteOffset(endText);
+            if (!suffixValue.has_value() || *suffixValue == 0) return errorResponse(416, "RANGE_NOT_SATISFIABLE", "The requested artifact range is invalid.", traceId);
+            start = *suffixValue >= fileSize ? 0 : fileSize - *suffixValue;
           } else {
-            start = std::stoull(startText);
-            if (!endText.empty()) end = std::stoull(endText);
+            const auto startValue = parseByteOffset(startText);
+            if (!startValue.has_value()) return errorResponse(416, "RANGE_NOT_SATISFIABLE", "The requested artifact range is invalid.", traceId);
+            start = *startValue;
+            if (!endText.empty()) {
+              const auto endValue = parseByteOffset(endText);
+              if (!endValue.has_value()) return errorResponse(416, "RANGE_NOT_SATISFIABLE", "The requested artifact range is invalid.", traceId);
+              end = *endValue;
+            }
           }
           if (start >= fileSize || end < start) return errorResponse(416, "RANGE_NOT_SATISFIABLE", "The requested artifact range is invalid.", traceId);
           const auto boundedEnd = std::min<std::uintmax_t>(end, fileSize - 1);
@@ -1100,7 +1148,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
       } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
     }
     if (parts.size() == 2 && request.method == "GET") { if (!web::requireRole(auth.context, "policies", "read")) return errorResponse(403, "FORBIDDEN", "Policy read permission is required.", traceId); return jsonResponse(200, {{"items", storage_->listPolicies(auth.context.tenantId)}}); }
-    if (parts.size() == 2 && request.method == "POST") { if (!web::requireRole(auth.context, "policies", "write")) return errorResponse(403, "FORBIDDEN", "Policy write permission is required.", traceId); try { auto body = parseBody(request); if (const auto error = policyValidationError(body); error.has_value()) return errorResponse(422, error->starts_with("UNKNOWN_") ? "UNKNOWN_POLICY_FIELD" : "INVALID_POLICY", "The policy contains unsupported or invalid safety configuration.", traceId, {{"reason", *error}}); body["created_by_actor_id"] = auth.context.actorId; const auto policy = storage_->createPolicy(auth.context.tenantId, body); return policy.has_value() ? jsonResponse(201, *policy) : errorResponse(409, "POLICY_CREATE_FAILED", storage_->lastError(), traceId); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); } }
+    if (parts.size() == 2 && request.method == "POST") { if (!web::requireRole(auth.context, "policies", "write")) return errorResponse(403, "FORBIDDEN", "Policy write permission is required.", traceId); try { auto body = parseBody(request); if (const auto error = policyValidationError(body); error.has_value()) return errorResponse(422, error->starts_with("UNKNOWN_") ? "UNKNOWN_POLICY_FIELD" : "INVALID_POLICY", "The policy contains unsupported or invalid safety configuration.", traceId, {{"reason", *error}}); body["created_by_actor_id"] = auth.context.actorId; const auto policy = storage_->createPolicy(auth.context.tenantId, body); return policy.has_value() ? jsonResponse(201, *policy) : errorResponse(409, "POLICY_CREATE_FAILED", "The rollout policy could not be created.", traceId); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); } }
     if (parts.size() == 3 && request.method == "GET") { if (!web::requireRole(auth.context, "policies", "read")) return errorResponse(403, "FORBIDDEN", "Policy read permission is required.", traceId); const auto policy = storage_->getPolicy(auth.context.tenantId, parts[2]); return policy.has_value() ? jsonResponse(200, *policy) : errorResponse(404, "NOT_FOUND", "Policy not found.", traceId); }
     if (parts.size() == 3 && request.method == "PATCH") {
       if (!web::requireRole(auth.context, "policies", "write")) return errorResponse(403, "FORBIDDEN", "Policy write permission is required.", traceId);
@@ -1138,11 +1186,11 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
           const Json candidate = {{"name", policy->value("name", "")}, {"version", policy->value("version", 1)}, {"selector", Json::parse(policy->value("selector_json", "{}"))}, {"stage_plan", Json::parse(policy->value("stage_plan_json", "[]"))}, {"health_gates", Json::parse(policy->value("health_gates_json", "{}"))}, {"max_offline_fraction", policy->value("max_offline_fraction", 0.2)}, {"telemetry_freshness_sec", policy->value("telemetry_freshness_sec", 120)}, {"min_observation_sec", policy->value("min_observation_sec", 900)}, {"two_person_approval", policy->value("two_person_approval", 1) != 0}, {"require_iot_evidence", policy->value("require_iot_evidence", 0) != 0}, {"rollback_requirement", policy->value("rollback_requirement", "required")}};
           if (const auto error = policyValidationError(candidate); error.has_value()) return errorResponse(422, "INVALID_POLICY", "The policy must validate before activation.", traceId, {{"reason", *error}});
         } catch (const std::exception&) { return errorResponse(422, "INVALID_POLICY", "The stored policy is not valid JSON.", traceId); }
-        if (!storage_->execute("UPDATE rollout_policies SET status='archived',updated_at=datetime('now') WHERE tenant_id=? AND status='active' AND id<>?", {auth.context.tenantId, parts[2]})) return errorResponse(409, "POLICY_UPDATE_FAILED", storage_->lastError(), traceId);
+        if (!storage_->execute("UPDATE rollout_policies SET status='archived',updated_at=datetime('now') WHERE tenant_id=? AND status='active' AND id<>?", {auth.context.tenantId, parts[2]})) return errorResponse(409, "POLICY_UPDATE_FAILED", "The rollout policy could not be updated.", traceId);
       }
       const auto status = parts[3] == "activate" ? "active" : parts[3] == "archive" ? "archived" : policy->value("status", "draft");
       const bool changed = parts[3] == "validate" ? true : storage_->execute("UPDATE rollout_policies SET status=?,updated_at=datetime('now') WHERE tenant_id=? AND id=?", {status, auth.context.tenantId, parts[2]});
-      return changed ? jsonResponse(200, {{"id", parts[2]}, {"status", status}, {"validation", parts[3] == "validate" ? "passed" : "not_run"}}) : errorResponse(409, "POLICY_UPDATE_FAILED", storage_->lastError(), traceId);
+      return changed ? jsonResponse(200, {{"id", parts[2]}, {"status", status}, {"validation", parts[3] == "validate" ? "passed" : "not_run"}}) : errorResponse(409, "POLICY_UPDATE_FAILED", "The rollout policy could not be updated.", traceId);
     }
   }
   if (parts.size() >= 2 && parts[0] == "api" && parts[1] == "benchmarks") {
@@ -1160,7 +1208,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
         const auto manifestJson = shared::CanonicalJson::serialize(manifest);
         if (corpusVersion != "v1") return errorResponse(422, "UNKNOWN_CORPUS", "Only the frozen v1 benchmark corpus is available.", traceId);
         const bool saved = storage_->execute("INSERT INTO benchmark_runs(id,tenant_id,corpus_version,corpus_manifest_json,corpus_manifest_digest,status,expected_case_count,completed_case_count,aggregate_metrics_json,requested_by_actor_id,created_at) VALUES(?,?,?,?,?,'queued',108,0,'{}',?,datetime('now'))", {id, auth.context.tenantId, corpusVersion, manifestJson, shared::DigestService::sha256Hex(manifestJson), auth.context.actorId});
-        return saved ? jsonResponse(202, {{"id", id}, {"status", "queued"}, {"corpus_version", corpusVersion}, {"expected_case_count", 108}}) : errorResponse(409, "BENCHMARK_SAVE_FAILED", storage_->lastError(), traceId);
+        return saved ? jsonResponse(202, {{"id", id}, {"status", "queued"}, {"corpus_version", corpusVersion}, {"expected_case_count", 108}}) : errorResponse(409, "BENCHMARK_SAVE_FAILED", "The benchmark run could not be queued.", traceId);
       } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); }
     }
     if (parts.size() == 3 && request.method == "GET") {
@@ -1240,11 +1288,9 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
         } else if (approvalAction == "rollback") {
           if (!storage_->updateRelease(auth.context.tenantId, releaseId, "rolling_back", capturedVersion)) return false;
           const auto rollbackArtifact = stringValue(*release, "rollback_artifact_id");
-        const auto assignments = storage_->query("SELECT id,stage_id,device_id,desired_generation FROM release_assignments WHERE tenant_id=? AND release_id=? AND state IN ('commanded','acknowledged','converged','failed','stranded')", {auth.context.tenantId, releaseId});
+        const auto assignments = storage_->query("SELECT a.id,a.stage_id,a.device_id,a.desired_generation,d.desired_generation AS device_generation FROM release_assignments a JOIN devices d ON d.tenant_id=a.tenant_id AND d.id=a.device_id WHERE a.tenant_id=? AND a.release_id=? AND a.state IN ('commanded','acknowledged','converged','failed','stranded')", {auth.context.tenantId, releaseId});
           for (const auto& assignment : assignments) {
-            const auto device = storage_->getDevice(auth.context.tenantId, assignment.at("device_id").get<std::string>());
-            if (!device.has_value()) return false;
-            const auto generation = std::max<long long>(device->value("desired_generation", 0LL) + 1, assignment.at("desired_generation").get<long long>() + 1);
+            const auto generation = std::max<long long>(assignment.value("device_generation", 0LL) + 1, assignment.at("desired_generation").get<long long>() + 1);
             const auto assignmentId = assignment.at("id").get<std::string>();
             if (!storage_->execute("UPDATE release_assignments SET desired_artifact_id=?,desired_generation=?,state='pending',failure_code=NULL,updated_at=datetime('now') WHERE tenant_id=? AND id=?", {rollbackArtifact, std::to_string(generation), auth.context.tenantId, assignmentId}) ||
                 !storage_->execute("UPDATE devices SET desired_generation=CASE WHEN desired_generation<? THEN ? ELSE desired_generation END,updated_at=datetime('now') WHERE tenant_id=? AND id=?", {std::to_string(generation), std::to_string(generation), auth.context.tenantId, assignment.at("device_id").get<std::string>()}) ||
@@ -1291,7 +1337,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
     if (auth.context.role != shared::Role::admin) return errorResponse(403, "FORBIDDEN", "Only administrators can operate integrations.", traceId);
     const auto adapter = parts[2];
     if (adapter != "iot_rest_v1" && adapter != "notification_hub_v1" && adapter != "workflow_manual_v1") return errorResponse(422, "UNKNOWN_ADAPTER", "The adapter type is not supported.", traceId);
-    const auto configured = storage_->query("SELECT id,endpoint_base_url,secret_ref,health_status,required_for_promotion FROM integration_configs WHERE tenant_id=? AND adapter_type=?", {auth.context.tenantId, adapter});
+    const auto configured = storage_->query("SELECT id,endpoint_base_url,secret_ref,settings_json,health_status,required_for_promotion FROM integration_configs WHERE tenant_id=? AND adapter_type=?", {auth.context.tenantId, adapter});
     if (configured.empty()) return errorResponse(404, "NOT_FOUND", "Integration configuration not found.", traceId);
     if (parts[3] == "test") {
       if (!safeAdapterUrl(config_, configured.front().value("endpoint_base_url", "http://localhost"))) return errorResponse(422, "UNSAFE_ADAPTER_URL", "The configured adapter endpoint is unsafe.", traceId);
@@ -1328,7 +1374,7 @@ HttpResponse ControlPlane::dispatch(const HttpRequest& request, const AuthResult
       if (!storage_->execute("UPDATE integration_configs SET enabled=?,health_status=?,updated_at=datetime('now') WHERE tenant_id=? AND adapter_type=?", {enabled, parts[3] == "enable" ? "healthy" : "disabled", auth.context.tenantId, adapter})) return false;
       return storage_->appendEvidence(auth.context.tenantId, std::string("integration.") + (parts[3] == "enable" ? "enabled" : "disabled"), "integration", adapter, {{"adapter_type", adapter}, {"enabled", parts[3] == "enable"}}, "operator", auth.context.actorId).has_value();
     });
-    if (!changed) return errorResponse(409, "INTEGRATION_UPDATE_FAILED", storage_->lastError(), traceId);
+    if (!changed) return errorResponse(409, "INTEGRATION_UPDATE_FAILED", "The integration state could not be updated.", traceId);
     return jsonResponse(200, {{"adapter_type", adapter}, {"enabled", parts[3] == "enable"}, {"status", parts[3] == "enable" ? "healthy" : "disabled"}});
   }
   if (parts.size() >= 2 && parts[0] == "api" && parts[1] == "notices") {
@@ -1361,11 +1407,11 @@ HttpResponse ControlPlane::releaseRoute(const HttpRequest& request, const AuthRe
       const auto expected = requested.value("expected_decision_digest", shared::DigestService::sha256Hex(shared::CanonicalJson::serialize(events)));
       const auto replayId = shared::Uuid::generate().str();
       const bool saved = storage_->execute("INSERT INTO replay_runs(id,tenant_id,release_id,source_kind,status,source_event_from,source_event_to,source_snapshot_json,expected_decision_digest,created_at) VALUES(?,?,?,'evidence','queued',?,?,?,?,datetime('now'))", {replayId, auth.context.tenantId, parts[2], std::to_string(rows.front().at("sequence_no").get<long long>()), std::to_string(rows.back().at("sequence_no").get<long long>()), shared::CanonicalJson::serialize(events), expected});
-      return saved ? jsonResponse(202, {{"id", replayId}, {"status", "queued"}, {"source_event_from", rows.front().at("sequence_no")}, {"source_event_to", rows.back().at("sequence_no")}, {"expected_decision_digest", expected}}) : errorResponse(409, "REPLAY_CREATE_FAILED", storage_->lastError(), traceId);
+      return saved ? jsonResponse(202, {{"id", replayId}, {"status", "queued"}, {"source_event_from", rows.front().at("sequence_no")}, {"source_event_to", rows.back().at("sequence_no")}, {"expected_decision_digest", expected}}) : errorResponse(409, "REPLAY_CREATE_FAILED", "The replay run could not be queued.", traceId);
     } catch (const std::exception&) { return errorResponse(422, "REPLAY_SOURCE_INVALID", "The release evidence source is malformed.", traceId); }
   }
   if (parts.size() == 2 && request.method == "GET") { if (!web::requireRole(auth.context, "release_drafts", "read")) return errorResponse(403, "FORBIDDEN", "Release read permission is required.", traceId); return jsonResponse(200, {{"items", storage_->listReleases(auth.context.tenantId)}}); }
-  if (parts.size() == 2 && request.method == "POST") { if (!web::requireRole(auth.context, "release_drafts", "write")) return errorResponse(403, "FORBIDDEN", "Release write permission is required.", traceId); try { auto body = parseBody(request); body["created_by_actor_id"] = auth.context.actorId; const auto release = storage_->createRelease(auth.context.tenantId, body); return release.has_value() ? jsonResponse(201, *release) : errorResponse(409, "RELEASE_CREATE_FAILED", storage_->lastError(), traceId); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); } }
+  if (parts.size() == 2 && request.method == "POST") { if (!web::requireRole(auth.context, "release_drafts", "write")) return errorResponse(403, "FORBIDDEN", "Release write permission is required.", traceId); try { auto body = parseBody(request); body["created_by_actor_id"] = auth.context.actorId; const auto release = storage_->createRelease(auth.context.tenantId, body); return release.has_value() ? jsonResponse(201, *release) : errorResponse(409, "RELEASE_CREATE_FAILED", "The release draft could not be created.", traceId); } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); } }
   if (parts.size() == 3 && request.method == "GET") {
     if (!web::requireRole(auth.context, "release_drafts", "read")) return errorResponse(403, "FORBIDDEN", "Release read permission is required.", traceId);
     const auto release = storage_->getRelease(auth.context.tenantId, parts[2]);
@@ -1475,12 +1521,11 @@ HttpResponse ControlPlane::releaseRoute(const HttpRequest& request, const AuthRe
     catch (const std::exception&) { return errorResponse(409, "FROZEN_POLICY_INVALID", "The release frozen policy cannot be evaluated.", traceId); }
     const auto freshnessSeconds = policy.value("telemetry_freshness_sec", config_.telemetryFreshnessSeconds);
     const bool iotEvidenceRequired = boolValue(policy, "require_iot_evidence", false);
-    const auto assignments = storage_->query("SELECT a.id,a.state,a.failure_code,d.last_seen_at FROM release_assignments a JOIN release_stages s ON s.tenant_id=a.tenant_id AND s.id=a.stage_id JOIN devices d ON d.tenant_id=a.tenant_id AND d.id=a.device_id WHERE a.tenant_id=? AND a.release_id=? AND s.ordinal<=?", {auth.context.tenantId, parts[2], std::to_string(stageOrdinal)});
+    const auto assignments = storage_->query("SELECT a.id,a.state,a.failure_code,d.last_seen_at,CASE WHEN d.last_seen_at IS NOT NULL AND d.last_seen_at >= datetime('now','-" + std::to_string(freshnessSeconds) + " seconds') THEN 1 ELSE 0 END AS is_fresh FROM release_assignments a JOIN release_stages s ON s.tenant_id=a.tenant_id AND s.id=a.stage_id JOIN devices d ON d.tenant_id=a.tenant_id AND d.id=a.device_id WHERE a.tenant_id=? AND a.release_id=? AND s.ordinal<=?", {auth.context.tenantId, parts[2], std::to_string(stageOrdinal)});
     domain::GateMetrics metrics;
     metrics.assigned = static_cast<int>(assignments.size());
-    const auto freshnessSql = "datetime('now','-" + std::to_string(freshnessSeconds) + " seconds')";
     for (const auto& assignment : assignments) {
-      if (!assignment.value("last_seen_at", "").empty() && !storage_->query("SELECT 1 AS fresh WHERE ? >= " + freshnessSql, {assignment.value("last_seen_at", "")}).empty()) ++metrics.fresh;
+      if (assignment.value("is_fresh", 0) != 0) ++metrics.fresh;
       const auto stateValue = assignment.value("state", "");
       if (stateValue == "failed") ++metrics.installFailures;
       if (stateValue == "converged") ++metrics.converged;
@@ -1510,7 +1555,7 @@ HttpResponse ControlPlane::releaseRoute(const HttpRequest& request, const AuthRe
     const auto id = shared::Uuid::generate().str();
     const auto sql = "INSERT INTO health_gate_evaluations(id,tenant_id,release_id,stage_id,decision,sample_window_start,sample_window_end,sample_count,eligible_device_count,fresh_device_count,metrics_json,failed_gates_json,evidence_digest,evaluated_at) VALUES(?,?,?,?,?,datetime('now','-" + std::to_string(config_.minObservationSeconds) + " seconds'),datetime('now'),?,?,?,?,?,?,datetime('now'))";
     const bool saved = storage_->execute(sql, {id, auth.context.tenantId, parts[2], stages.front().at("id").get<std::string>(), domain::toString(decision), std::to_string(metrics.assigned), std::to_string(metrics.assigned), std::to_string(metrics.fresh), metricsJson.dump(), failed.dump(), evidenceDigest});
-    if (!saved) return errorResponse(409, "GATE_EVALUATION_FAILED", storage_->lastError(), traceId);
+    if (!saved) return errorResponse(409, "GATE_EVALUATION_FAILED", "The health gate evaluation could not be recorded.", traceId);
     if (!storage_->appendEvidence(auth.context.tenantId, "release.gate.evaluated", "release", parts[2], {{"evaluation_id", id}, {"decision", domain::toString(decision)}, {"evidence_digest", evidenceDigest}}, "operator", auth.context.actorId).has_value()) return errorResponse(500, "EVIDENCE_COMMIT_FAILED", "The gate evaluation could not write audit evidence.", traceId);
     return jsonResponse(201, {{"id", id}, {"stage_ordinal", stageOrdinal}, {"decision", domain::toString(decision)}, {"metrics", metricsJson}, {"failed_gates", failed}, {"evidence_digest", evidenceDigest}});
   }
@@ -1534,7 +1579,7 @@ HttpResponse ControlPlane::releaseRoute(const HttpRequest& request, const AuthRe
       if (!storage_->execute("INSERT INTO approval_requests(id,tenant_id,release_id,action,status,captured_release_version,gate_evaluation_id,requested_by_actor_id,request_reason,evidence_digest,expires_at,created_at,updated_at) SELECT ?,tenant_id,id,'gate_override','requested',version,?,?,?, ?,datetime('now','+30 minutes'),datetime('now'),datetime('now') FROM releases WHERE tenant_id=? AND id=?", {id, parts[4], auth.context.actorId, reason, evaluation.front().at("evidence_digest").get<std::string>(), auth.context.tenantId, parts[2]})) return false;
       return storage_->appendEvidence(auth.context.tenantId, "release.gate_override_approval_requested", "release", parts[2], {{"approval_request_id", id}, {"evaluation_id", parts[4]}, {"release_version", release->value("version", 1)}, {"reason", reason}}, "operator", auth.context.actorId).has_value();
     });
-    return created ? jsonResponse(202, {{"id", id}, {"status", "requested"}}) : errorResponse(409, "APPROVAL_CREATE_FAILED", storage_->lastError(), traceId);
+    return created ? jsonResponse(202, {{"id", id}, {"status", "requested"}}) : errorResponse(409, "APPROVAL_CREATE_FAILED", "The approval request could not be created.", traceId);
   }
   if (parts.size() == 4 && request.method == "POST") {
     if (!web::requireRole(auth.context, "live_release", "control")) return errorResponse(403, "FORBIDDEN", "Release control permission is required.", traceId);
@@ -1605,16 +1650,14 @@ HttpResponse ControlPlane::releaseRoute(const HttpRequest& request, const AuthRe
       if (*action == domain::ReleaseAction::cancel && !storage_->execute("UPDATE approval_requests SET status='superseded',updated_at=datetime('now') WHERE tenant_id=? AND release_id=? AND status='requested'", {auth.context.tenantId, parts[2]})) return false;
       if (*action == domain::ReleaseAction::start && next.value() == domain::ReleaseState::running) {
         const auto stages = storage_->query("SELECT id,target_percentage FROM release_stages WHERE tenant_id=? AND release_id=? AND ordinal=1", {auth.context.tenantId, parts[2]});
-        const auto memberships = storage_->query("SELECT device_id FROM release_memberships WHERE tenant_id=? AND release_id=? ORDER BY cohort_ordinal", {auth.context.tenantId, parts[2]});
+        const auto memberships = storage_->query("SELECT m.device_id,d.desired_generation FROM release_memberships m JOIN devices d ON d.tenant_id=m.tenant_id AND d.id=m.device_id WHERE m.tenant_id=? AND m.release_id=? ORDER BY m.cohort_ordinal", {auth.context.tenantId, parts[2]});
         if (!stages.empty()) {
           if (!storage_->execute("UPDATE release_stages SET status='active',started_at=COALESCE(started_at,datetime('now')),observation_started_at=COALESCE(observation_started_at,datetime('now')),observation_ends_at=COALESCE(observation_ends_at,datetime('now','+" + std::to_string(observationSeconds) + " seconds')),updated_at=datetime('now') WHERE tenant_id=? AND release_id=? AND ordinal=1 AND status='pending'", {auth.context.tenantId, parts[2]})) return false;
           const auto targetPercentage = stages.front().value("target_percentage", 1);
           const auto targetCount = std::min(memberships.size(), std::max<std::size_t>(1, (memberships.size() * static_cast<std::size_t>(targetPercentage) + 99U) / 100U));
           for (std::size_t index = 0; index < targetCount; ++index) {
             const auto deviceId = memberships[index].at("device_id").get<std::string>();
-            const auto device = storage_->getDevice(auth.context.tenantId, deviceId);
-            if (!device.has_value()) return false;
-            const auto generation = std::max<long long>(1, device->value("desired_generation", 0LL) + 1);
+            const auto generation = std::max<long long>(1, memberships[index].value("desired_generation", 0LL) + 1);
             const auto assignmentId = shared::Uuid::generate().str();
             const auto inserted = storage_->execute("INSERT OR IGNORE INTO release_assignments(id,tenant_id,release_id,stage_id,device_id,desired_artifact_id,desired_generation,state,commanded_at,updated_at) SELECT ?,tenant_id,?,?,?,artifact_id,?,'commanded',datetime('now'),datetime('now') FROM releases WHERE tenant_id=? AND id=?", {assignmentId, parts[2], stages.front().at("id").get<std::string>(), deviceId, std::to_string(generation), auth.context.tenantId, parts[2]});
             if (inserted) {
@@ -1626,11 +1669,9 @@ HttpResponse ControlPlane::releaseRoute(const HttpRequest& request, const AuthRe
         }
       }
       if (*action == domain::ReleaseAction::rollback) {
-        const auto assignments = storage_->query("SELECT id,device_id,stage_id FROM release_assignments WHERE tenant_id=? AND release_id=? AND state NOT IN ('rolled_back','superseded')", {auth.context.tenantId, parts[2]});
+        const auto assignments = storage_->query("SELECT a.id,a.device_id,a.stage_id,d.desired_generation AS device_generation FROM release_assignments a JOIN devices d ON d.tenant_id=a.tenant_id AND d.id=a.device_id WHERE a.tenant_id=? AND a.release_id=? AND a.state NOT IN ('rolled_back','superseded')", {auth.context.tenantId, parts[2]});
         for (const auto& assignment : assignments) {
-          const auto device = storage_->getDevice(auth.context.tenantId, assignment.at("device_id").get<std::string>());
-          if (!device.has_value()) return false;
-          const auto generation = device->value("desired_generation", 0LL) + 1;
+          const auto generation = assignment.value("device_generation", 0LL) + 1;
           if (!storage_->execute("UPDATE release_assignments SET desired_artifact_id=?,desired_generation=?,state='pending',updated_at=datetime('now') WHERE tenant_id=? AND id=?", {stringValue(*release, "rollback_artifact_id"), std::to_string(generation), auth.context.tenantId, assignment.at("id").get<std::string>()}) ||
               !storage_->execute("UPDATE devices SET desired_generation=CASE WHEN desired_generation<? THEN ? ELSE desired_generation END,updated_at=datetime('now') WHERE tenant_id=? AND id=?", {std::to_string(generation), std::to_string(generation), auth.context.tenantId, assignment.at("device_id").get<std::string>()}) ||
               !storage_->execute("INSERT OR IGNORE INTO rollout_commands(id,tenant_id,release_id,stage_id,assignment_id,device_id,command_type,desired_generation,artifact_id,payload_json,idempotency_key,not_before,expires_at,issued_at) VALUES(?,?,?,?,? ,?,'rollback',?,?,?, ?,datetime('now'),datetime('now','+7 days'),datetime('now'))", {shared::Uuid::generate().str(), auth.context.tenantId, parts[2], assignment.at("stage_id").get<std::string>(), assignment.at("id").get<std::string>(), assignment.at("device_id").get<std::string>(), std::to_string(generation), stringValue(*release, "rollback_artifact_id"), "{}", "rollback-" + assignment.at("id").get<std::string>() + "-" + std::to_string(generation)})) return false;
@@ -1671,7 +1712,7 @@ HttpResponse ControlPlane::simulationRoute(const HttpRequest& request, const Aut
       const auto id = shared::Uuid::generate().str();
       const auto serialized = shared::CanonicalJson::serialize(input);
       const bool saved = storage_->execute("INSERT INTO simulation_runs(id,tenant_id,scenario_name,scenario_version,status,seed,input_json,input_digest,simulator_version,result_json,result_digest,trace_digest,requested_by_actor_id,started_at,completed_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,NULL,NULL,datetime('now'))", {id, auth.context.tenantId, body.value("scenario_name", "adhoc"), body.value("scenario_version", "1"), "queued", std::to_string(seed), serialized, shared::DigestService::sha256Hex(serialized), validation.value->simulatorVersion, auth.context.actorId});
-      return saved ? jsonResponse(202, {{"id", id}, {"status", "queued"}, {"input_digest", shared::DigestService::sha256Hex(serialized)}, {"simulator_version", validation.value->simulatorVersion}}) : errorResponse(409, "SIMULATION_SAVE_FAILED", storage_->lastError(), traceId);
+      return saved ? jsonResponse(202, {{"id", id}, {"status", "queued"}, {"input_digest", shared::DigestService::sha256Hex(serialized)}, {"simulator_version", validation.value->simulatorVersion}}) : errorResponse(409, "SIMULATION_SAVE_FAILED", "The simulation run could not be queued.", traceId);
     } catch (const std::exception&) { return errorResponse(400, "INVALID_JSON", "Simulation input must be valid JSON.", traceId); }
   }
   if (parts.size() == 3 && request.method == "GET") {
@@ -1687,7 +1728,7 @@ HttpResponse ControlPlane::simulationRoute(const HttpRequest& request, const Aut
     try {
       const auto replayId = shared::Uuid::generate().str();
       const bool saved = storage_->execute("INSERT INTO replay_runs(id,tenant_id,simulation_run_id,source_kind,status,expected_decision_digest,created_at) VALUES(?,?,?,'simulation','queued',?,datetime('now'))", {replayId, auth.context.tenantId, parts[2], source.front().value("result_digest", "")});
-      return saved ? jsonResponse(202, {{"id", replayId}, {"status", "queued"}, {"expected_digest", source.front().value("result_digest", "")}}) : errorResponse(409, "REPLAY_CREATE_FAILED", storage_->lastError(), traceId);
+      return saved ? jsonResponse(202, {{"id", replayId}, {"status", "queued"}, {"expected_digest", source.front().value("result_digest", "")}}) : errorResponse(409, "REPLAY_CREATE_FAILED", "The replay run could not be queued.", traceId);
     } catch (const std::exception&) { return errorResponse(422, "REPLAY_SOURCE_INVALID", "The frozen simulation input cannot be replayed.", traceId); }
   }
   return errorResponse(404, "NOT_FOUND", "The simulation route does not exist.", traceId);
@@ -1696,7 +1737,7 @@ HttpResponse ControlPlane::simulationRoute(const HttpRequest& request, const Aut
 HttpResponse ControlPlane::evidenceRoute(const HttpRequest& request, const AuthResult& auth, const std::vector<std::string>& parts) {
   const auto traceId = auth.traceId;
   if (parts.size() == 2 && request.method == "GET") { if (!web::requireRole(auth.context, "evidence", "read")) return errorResponse(403, "FORBIDDEN", "Evidence read permission is required.", traceId); return jsonResponse(200, {{"items", storage_->query("SELECT id,sequence_no,aggregate_type,aggregate_id,event_type,actor_type,actor_id,payload_json,occurred_at,trace_id,previous_hash,event_hash FROM evidence_events WHERE tenant_id=? ORDER BY sequence_no", {auth.context.tenantId})}}); }
-  if (parts.size() == 2 && request.method == "POST") { if (!web::requireRole(auth.context, "evidence", "write")) return errorResponse(403, "FORBIDDEN", "Evidence write permission is required.", traceId); try { const auto body = parseBody(request); const auto event = storage_->appendEvidence(auth.context.tenantId, body.value("event_type", "operator.note"), body.value("aggregate_type", "tenant"), body.value("aggregate_id", auth.context.tenantId), body.value("payload", body), "operator", auth.context.actorId); if (!event.has_value()) ++evidenceAppendFailures_; return event.has_value() ? jsonResponse(201, *event) : errorResponse(409, "EVIDENCE_APPEND_FAILED", storage_->lastError(), traceId); } catch (const std::exception&) { ++evidenceAppendFailures_; return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); } }
+  if (parts.size() == 2 && request.method == "POST") { if (!web::requireRole(auth.context, "evidence", "write")) return errorResponse(403, "FORBIDDEN", "Evidence write permission is required.", traceId); try { const auto body = parseBody(request); const auto event = storage_->appendEvidence(auth.context.tenantId, body.value("event_type", "operator.note"), body.value("aggregate_type", "tenant"), body.value("aggregate_id", auth.context.tenantId), body.value("payload", body), "operator", auth.context.actorId); if (!event.has_value()) ++evidenceAppendFailures_; return event.has_value() ? jsonResponse(201, *event) : errorResponse(409, "EVIDENCE_APPEND_FAILED", "The evidence event could not be appended.", traceId); } catch (const std::exception&) { ++evidenceAppendFailures_; return errorResponse(400, "INVALID_JSON", "Request body must be valid JSON.", traceId); } }
   if (parts.size() == 3 && parts[2] == "verify" && request.method == "POST") { if (!web::requireRole(auth.context, "evidence", "read")) return errorResponse(403, "FORBIDDEN", "Evidence read permission is required.", traceId); return jsonResponse(200, storage_->verifyEvidence(auth.context.tenantId)); }
   if (parts.size() == 3 && parts[2] == "exports" && request.method == "POST") {
     if (!web::requireRole(auth.context, "evidence_exports", "write")) return errorResponse(403, "FORBIDDEN", "Evidence export permission is required.", traceId);
@@ -1704,7 +1745,7 @@ HttpResponse ControlPlane::evidenceRoute(const HttpRequest& request, const AuthR
     const auto events = storage_->query("SELECT id,sequence_no,tenant_id,aggregate_type,aggregate_id,event_type,actor_type,actor_id,payload_json,occurred_at,trace_id,previous_hash,event_hash FROM evidence_events WHERE tenant_id=? ORDER BY sequence_no", {auth.context.tenantId});
     const auto id = shared::Uuid::generate().str();
     const bool saved = storage_->execute("INSERT INTO evidence_exports(id,tenant_id,status,source_event_from,source_event_to,source_chain_head_hash,aggregate_filters_json,tenant_snapshot_json,requested_by_actor_id,created_at) VALUES(?,?, 'queued',?,?,?,?,?,?,datetime('now'))", {id, auth.context.tenantId, events.empty() ? "0" : std::to_string(events.front().at("sequence_no").get<int>()), events.empty() ? "0" : std::to_string(events.back().at("sequence_no").get<int>()), events.empty() ? std::string(64, '0') : events.back().at("event_hash").get<std::string>(), "{}", shared::CanonicalJson::serialize(tenant), auth.context.actorId});
-    return saved ? jsonResponse(202, {{"id", id}, {"status", "queued"}, {"event_count", events.size()}}) : errorResponse(409, "EVIDENCE_EXPORT_FAILED", storage_->lastError(), traceId);
+    return saved ? jsonResponse(202, {{"id", id}, {"status", "queued"}, {"event_count", events.size()}}) : errorResponse(409, "EVIDENCE_EXPORT_FAILED", "The evidence export could not be queued.", traceId);
   }
   if (parts.size() == 4 && parts[2] == "exports" && request.method == "GET") {
     if (!web::requireRole(auth.context, "evidence", "read")) return errorResponse(403, "FORBIDDEN", "Evidence export permission is required.", traceId);
@@ -1747,7 +1788,7 @@ HttpResponse ControlPlane::agentRoute(const HttpRequest& request, const AuthResu
     int status = 200;
     std::uintmax_t start = 0;
     std::uintmax_t end = fileSize - 1;
-    std::map<std::string, std::string> responseHeaders{{"ETag", "\"" + parts[4] + "\""}, {"X-Artifact-SHA256", parts[4]}, {"Content-Disposition", "attachment; filename=\"" + artifact.front().at("file_name").get<std::string>() + "\""}, {"Accept-Ranges", "bytes"}};
+    std::map<std::string, std::string> responseHeaders{{"ETag", "\"" + parts[4] + "\""}, {"X-Artifact-SHA256", parts[4]}, {"Content-Disposition", "attachment; filename=\"" + safeFileName(artifact.front().at("file_name").get<std::string>()) + "\""}, {"Accept-Ranges", "bytes"}};
     const auto range = header(request, "range");
     if (range.starts_with("bytes=")) {
       try {
@@ -1856,8 +1897,10 @@ HttpResponse ControlPlane::agentRoute(const HttpRequest& request, const AuthResu
        const auto reportId = body.value("report_id", std::string{});
        const auto sequence = body.value("sequence", body.value("report_sequence", 0LL));
        if (reportId.empty() || sequence < 1 || header(request, "x-device-sequence") != std::to_string(sequence)) return errorResponse(422, "INVALID_ROTATION_ACK", "Rotation acknowledgement requires a report_id and matching sequence.", traceId);
-       const auto version = body.value("key_version", std::stoi(header(request, "x-device-key-version")));
-       if (std::to_string(version) != header(request, "x-device-key-version")) return errorResponse(409, "ROTATION_VERSION_MISMATCH", "The signed key version must match the acknowledgement.", traceId);
+       const auto headerVersion = parseStrictInt(header(request, "x-device-key-version"));
+       if (!headerVersion.has_value() || *headerVersion < 1) return errorResponse(409, "ROTATION_VERSION_MISMATCH", "The signed key version must be a valid positive integer.", traceId);
+       const auto version = body.value("key_version", *headerVersion);
+       if (version != *headerVersion) return errorResponse(409, "ROTATION_VERSION_MISMATCH", "The signed key version must match the acknowledgement.", traceId);
        const auto successor = storage_->query("SELECT id,supersedes_credential_id,secret_ciphertext FROM device_credentials WHERE tenant_id=? AND device_id=? AND key_version=? AND supersedes_credential_id IS NOT NULL AND acknowledged_at IS NULL AND revoked_at IS NULL", {auth.context.tenantId, auth.context.actorId, std::to_string(version)});
        const auto successorSecret = successor.empty() ? std::optional<std::string>{} : shared::DigestService::decryptSecret(config_.credentialEncryptionKey, successor.front().value("secret_ciphertext", ""));
       const bool acknowledged = !successor.empty() && successorSecret.has_value() && storage_->transaction([&] {

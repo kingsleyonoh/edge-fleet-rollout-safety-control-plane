@@ -1,9 +1,15 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <limits>
+#include <string>
+#include <string_view>
+
+#include "infrastructure/integrations.hpp"
 #include "shared/canonical_json.hpp"
 #include "shared/config.hpp"
 #include "shared/digest_service.hpp"
 #include "shared/types.hpp"
+#include "web/http_server.hpp"
 
 using edgefleet::shared::CanonicalJson;
 using edgefleet::shared::Config;
@@ -60,4 +66,97 @@ TEST_CASE("UUIDs are opaque, non-empty, and distinct", "[unit]") {
   REQUIRE(first.isValid());
   REQUIRE(second.isValid());
   REQUIRE(first != second);
+}
+
+TEST_CASE("digest service handles length wraparound, non-terminated hashes, and token bounds", "[unit][security]") {
+  REQUIRE(DigestService::constantTimeEqual("", ""));
+  REQUIRE(DigestService::constantTimeEqual("abc", "abc"));
+  REQUIRE_FALSE(DigestService::constantTimeEqual("abc", "abd"));
+  REQUIRE_FALSE(DigestService::constantTimeEqual(std::string(256, '\0'), ""));
+  REQUIRE_FALSE(DigestService::constantTimeEqual(std::string(256, 'a'), std::string(255, 'a')));
+  const std::string longA(300, 'x');
+  std::string longB = longA;
+  REQUIRE(DigestService::constantTimeEqual(longA, longB));
+  longB[299] = 'y';
+  REQUIRE_FALSE(DigestService::constantTimeEqual(longA, longB));
+  REQUIRE(DigestService::randomToken(0).empty());
+  REQUIRE(DigestService::randomToken(16).size() == 32);
+
+  const auto hash = DigestService::argon2idHash("s3cr3t-value");
+  REQUIRE_FALSE(hash.empty());
+  const std::string padded = hash + "GARBAGE_NO_NULL";
+  const std::string_view slice(padded.data(), hash.size());
+  REQUIRE(DigestService::argon2idVerify("s3cr3t-value", slice));
+  REQUIRE_FALSE(DigestService::argon2idVerify("wrong-value", slice));
+  std::string withEmbeddedNul = hash;
+  withEmbeddedNul.push_back('\0');
+  withEmbeddedNul.append("trail");
+  REQUIRE_FALSE(DigestService::argon2idVerify("s3cr3t-value", withEmbeddedNul));
+}
+
+TEST_CASE("HTTP 503 SERVER_BUSY response computes Content-Length dynamically from body size", "[unit][http][security]") {
+  const auto response = edgefleet::web::serverBusyResponse();
+  const auto sep = response.find("\r\n\r\n");
+  REQUIRE(sep != std::string::npos);
+  const auto body = response.substr(sep + 4);
+  const std::string headerPrefix = "Content-Length: ";
+  const auto clPos = response.find(headerPrefix);
+  REQUIRE(clPos != std::string::npos);
+  REQUIRE(clPos < sep);
+  const auto clEnd = response.find("\r\n", clPos);
+  REQUIRE(clEnd != std::string::npos);
+  const auto clValue = response.substr(clPos + headerPrefix.size(), clEnd - (clPos + headerPrefix.size()));
+  REQUIRE(clValue == std::to_string(body.size()));
+}
+
+TEST_CASE("adapter classifyResponse treats deterministic policy and SSRF errors as permanent failures", "[unit][security]") {
+  using edgefleet::infrastructure::AdapterContract;
+  using edgefleet::infrastructure::DeliveryDisposition;
+  using edgefleet::shared::HttpClientResponse;
+  using edgefleet::shared::Result;
+
+  for (const auto* code : {"SSRF_REDIRECT_REJECTED",
+                           "UNSAFE_ADAPTER_URL",
+                           "HTTP_CLIENT_HEADER_INVALID",
+                           "HTTP_CLIENT_TIMEOUT_INVALID",
+                           "HTTP_CLIENT_REQUEST_INVALID",
+                           "HTTP_RESPONSE_TOO_LARGE",
+                           "TLS_VALIDATION_FAILED"}) {
+    const auto result = AdapterContract::classifyResponse(
+        Result<HttpClientResponse>::failure({code, "policy failure", 422}));
+    REQUIRE(result.disposition == DeliveryDisposition::permanent_failure);
+    REQUIRE(result.errorCode == code);
+  }
+  const auto timeout = AdapterContract::classifyResponse(
+      Result<HttpClientResponse>::failure({"HTTP_TIMEOUT", "timed out", 503}));
+  REQUIRE(timeout.disposition == DeliveryDisposition::retryable_failure);
+  REQUIRE(timeout.errorCode == "HTTP_TIMEOUT");
+  const auto transport = AdapterContract::classifyResponse(
+      Result<HttpClientResponse>::failure({"HTTP_TRANSPORT_FAILED", "connection reset", 503}));
+  REQUIRE(transport.disposition == DeliveryDisposition::retryable_failure);
+  REQUIRE(transport.errorCode == "HTTP_TRANSPORT_FAILED");
+}
+
+TEST_CASE("config defaults keep ecosystem integrations disabled and harden SSRF URL checks", "[unit][security]") {
+  const auto defaults = Config::defaultsForTests();
+  REQUIRE_FALSE(defaults.iotEnabled);
+  REQUIRE(defaults.iotFixtureMode);
+  REQUIRE_FALSE(defaults.notificationEnabled);
+  REQUIRE(defaults.notificationFixtureMode);
+  REQUIRE_FALSE(defaults.workflowEnabled);
+  REQUIRE(defaults.workflowFixtureMode);
+
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://127.0.0.1:0"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://010.0.0.1:8080"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://0127.0.0.1:8080"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://169.254.169.254/latest"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://user:pass@127.0.0.1:8080"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://127.0.0.1:8080/\r\nX-Injected: 1"));
+
+  auto nanConfig = Config::defaultsForTests();
+  nanConfig.convergenceTarget = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE(Config::validate(nanConfig).has_value());
+  nanConfig = Config::defaultsForTests();
+  nanConfig.maxOfflineFraction = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE(Config::validate(nanConfig).has_value());
 }

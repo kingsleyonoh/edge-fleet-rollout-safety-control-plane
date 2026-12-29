@@ -204,7 +204,9 @@ int fakeDeviceReport(const std::string& url, const std::string& deviceId, const 
   if (lineEnd != std::string::npos) {
     try {
       const auto firstSpace = response.find(' ');
-      status = std::stoi(response.substr(firstSpace + 1, 3));
+      if (firstSpace != std::string::npos && firstSpace + 4 <= lineEnd) {
+        status = std::stoi(response.substr(firstSpace + 1, 3));
+      }
     } catch (const std::exception&) { status = 1; }
   }
   const auto bodyStart = response.find("\r\n\r\n");

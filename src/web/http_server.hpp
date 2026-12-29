@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -36,6 +37,8 @@ struct HttpResponse {
 
 using RequestHandler = std::function<HttpResponse(const HttpRequest&)>;
 
+std::string serverBusyResponse();
+
 class HttpServer {
  public:
   HttpServer(std::string host, int port, RequestHandler handler, std::string bodySpoolDirectory = {}, std::size_t maxBodyBytes = 100ULL * 1024ULL * 1024ULL);
@@ -56,8 +59,13 @@ class HttpServer {
   std::atomic<bool> running_{false};
   std::atomic<std::uintptr_t> listenSocket_{0};
   std::atomic<int> boundPort_{0};
+  struct ClientThread {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
   std::mutex clientsMutex_;
-  std::vector<std::thread> clientThreads_;
+  std::vector<ClientThread> clientThreads_;
+  std::atomic<std::size_t> activeConnections_{0};
 };
 
 }  // namespace edgefleet::web

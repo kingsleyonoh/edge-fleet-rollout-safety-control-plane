@@ -1,5 +1,6 @@
 #include "domain/artifact.hpp"
 
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -26,21 +27,40 @@ std::string bioText(BIO* bio) {
 }
 
 std::string base64Encode(const unsigned char* bytes, int length) {
+  if (length < 0) return {};
   std::string output(static_cast<std::size_t>(4 * ((length + 2) / 3)), '\0');
   EVP_EncodeBlock(reinterpret_cast<unsigned char*>(output.data()), bytes, length);
   return output;
 }
 
 std::vector<unsigned char> base64Decode(std::string_view input) {
-  std::vector<unsigned char> output((input.size() * 3) / 4 + 3);
+  if (input.empty() || (input.size() % 4) != 0 ||
+      input.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+    return {};
+  }
+  std::size_t padding = 0;
+  for (std::size_t index = 0; index < input.size(); ++index) {
+    const auto character = input[index];
+    if (character == '=') {
+      if (index < input.size() - 2) return {};
+      ++padding;
+    } else {
+      if (padding > 0) return {};
+      const bool valid = (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
+                         (character >= '0' && character <= '9') || character == '+' || character == '/';
+      if (!valid) return {};
+    }
+  }
+  if (padding > 2) return {};
+  std::vector<unsigned char> output((input.size() / 4) * 3);
   const auto length = EVP_DecodeBlock(output.data(), reinterpret_cast<const unsigned char*>(input.data()), static_cast<int>(input.size()));
-  if (length < 0) return {};
-  output.resize(static_cast<std::size_t>(length));
-  while (!output.empty() && input.back() == '=') { output.pop_back(); input.remove_suffix(1); }
+  if (length < 0 || static_cast<std::size_t>(length) < padding) return {};
+  output.resize(static_cast<std::size_t>(length) - padding);
   return output;
 }
 
 EVP_PKEY* readPrivate(std::string_view pem) {
+  if (pem.empty() || pem.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return nullptr;
   BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
   if (bio == nullptr) return nullptr;
   EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
@@ -49,6 +69,7 @@ EVP_PKEY* readPrivate(std::string_view pem) {
 }
 
 EVP_PKEY* readPublic(std::string_view pem) {
+  if (pem.empty() || pem.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return nullptr;
   BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
   if (bio == nullptr) return nullptr;
   EVP_PKEY* key = PEM_read_bio_PUBKEY(bio, nullptr, nullptr, nullptr);

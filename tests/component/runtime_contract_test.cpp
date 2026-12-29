@@ -55,6 +55,31 @@ TEST_CASE("adapter contracts normalize fixtures and fail closed", "[component][i
   REQUIRE(dead.disposition == edgefleet::infrastructure::DeliveryDisposition::ambiguous_delivery);
   REQUIRE(edgefleet::infrastructure::isSupportedAdapterType("iot_rest_v1"));
   REQUIRE_FALSE(edgefleet::infrastructure::isSupportedAdapterType("unknown"));
+
+  edgefleet::shared::HttpClientPool pool(2);
+  const auto ssrfDelivery = edgefleet::infrastructure::AdapterContract::liveDelivery(
+      "notification_hub_v1", "http://169.254.169.254/latest", "secret", {{"event", "test"}}, "idem-1", {}, pool);
+  REQUIRE(ssrfDelivery.errorCode == "UNSAFE_ADAPTER_URL");
+  const auto crlfDelivery = edgefleet::infrastructure::AdapterContract::liveDelivery(
+      "notification_hub_v1", "http://127.0.0.1:8080", "secret\r\nX-Evil: 1", {{"event", "test"}}, "idem-2", {}, pool);
+  REQUIRE(crlfDelivery.errorCode == "ADAPTER_HEADER_INVALID");
+  const auto traversalWorkflow = edgefleet::infrastructure::AdapterContract::liveDelivery(
+      "workflow_manual_v1", "http://127.0.0.1:8080", "secret", {{"event", "test"}}, "idem-3", {{"workflow_id", "../admin"}}, pool);
+  REQUIRE(traversalWorkflow.errorCode == "WORKFLOW_ID_INVALID");
+  const auto traversalStatus = edgefleet::infrastructure::AdapterContract::liveWorkflowStatus(
+      "http://127.0.0.1:8080", "secret", "exec-1?redirect=http://evil", pool);
+  REQUIRE_FALSE(traversalStatus.ok());
+  REQUIRE(traversalStatus.error->code == "WORKFLOW_EXECUTION_ID_INVALID");
+  const auto unsafeIot = edgefleet::infrastructure::AdapterContract::liveIotReadings(
+      "http://169.254.169.254", "secret", "", pool);
+  REQUIRE_FALSE(unsafeIot.ok());
+  REQUIRE(unsafeIot.error->code == "UNSAFE_ADAPTER_URL");
+  const auto invalidTimeout = pool.request({"GET", "http://127.0.0.1:8080/health", {}, "", 0});
+  REQUIRE_FALSE(invalidTimeout.ok());
+  REQUIRE(invalidTimeout.error->code == "HTTP_CLIENT_TIMEOUT_INVALID");
+  const auto invalidHeader = pool.request({"GET", "http://127.0.0.1:8080/health", {{"X-Test", "ok\r\nInjected: 1"}}, "", 5});
+  REQUIRE_FALSE(invalidHeader.ok());
+  REQUIRE(invalidHeader.error->code == "HTTP_CLIENT_HEADER_INVALID");
 }
 
 namespace {

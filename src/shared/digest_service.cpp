@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
-#include <random>
+#include <limits>
+#include <memory>
 #include <string_view>
 #include <vector>
 
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
@@ -46,12 +48,23 @@ std::optional<std::vector<unsigned char>> hexDecode(std::string_view value) {
   return bytes;
 }
 
-std::array<unsigned char, 32> deriveSecretKey(std::string_view material) {
-  std::array<unsigned char, 32> key{};
+bool deriveSecretKey(std::string_view material, std::array<unsigned char, 32>& key) {
   unsigned int length = 0;
-  EVP_Digest(material.data(), material.size(), key.data(), &length, EVP_sha256(), nullptr);
-  return key;
+  return EVP_Digest(material.data(), material.size(), key.data(), &length, EVP_sha256(), nullptr) == 1 && length == key.size();
 }
+
+struct CleanseGuard {
+  void* ptr;
+  std::size_t size;
+  CleanseGuard(void* p, std::size_t s) noexcept : ptr(p), size(s) {}
+  ~CleanseGuard() noexcept {
+    if (ptr != nullptr && size > 0) OPENSSL_cleanse(ptr, size);
+  }
+  CleanseGuard(const CleanseGuard&) = delete;
+  CleanseGuard& operator=(const CleanseGuard&) = delete;
+};
+
+using CipherContextPtr = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
 
 }  // namespace
 
@@ -59,11 +72,12 @@ std::string DigestService::sha256Hex(std::string_view input) {
   std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
   unsigned int length = 0;
   EVP_MD_CTX* context = EVP_MD_CTX_new();
-  EVP_DigestInit_ex(context, EVP_sha256(), nullptr);
-  EVP_DigestUpdate(context, input.data(), input.size());
-  EVP_DigestFinal_ex(context, digest.data(), &length);
+  if (context == nullptr) return {};
+  const bool ok = EVP_DigestInit_ex(context, EVP_sha256(), nullptr) == 1 &&
+                  EVP_DigestUpdate(context, input.data(), input.size()) == 1 &&
+                  EVP_DigestFinal_ex(context, digest.data(), &length) == 1;
   EVP_MD_CTX_free(context);
-  return hexEncode(digest.data(), length);
+  return ok ? hexEncode(digest.data(), length) : std::string{};
 }
 
 std::string DigestService::sha256File(const std::string& path) {
@@ -94,62 +108,73 @@ std::string DigestService::sha256File(const std::string& path) {
 }
 
 std::string DigestService::hmacSha256Hex(std::string_view key, std::string_view input) {
+  if (key.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return {};
   std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
   unsigned int length = 0;
-  HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), reinterpret_cast<const unsigned char*>(input.data()), input.size(), digest.data(), &length);
+  if (HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+           reinterpret_cast<const unsigned char*>(input.data()), input.size(), digest.data(), &length) == nullptr) {
+    return {};
+  }
   return hexEncode(digest.data(), length);
 }
 
 bool DigestService::constantTimeEqual(std::string_view left, std::string_view right) {
+  if (left.size() == right.size()) {
+    return left.empty() || CRYPTO_memcmp(left.data(), right.data(), left.size()) == 0;
+  }
   const auto length = std::max(left.size(), right.size());
-  unsigned char difference = static_cast<unsigned char>(left.size() ^ right.size());
+  volatile std::size_t difference = left.size() ^ right.size();
   for (std::size_t index = 0; index < length; ++index) {
-    const auto a = index < left.size() ? static_cast<unsigned char>(left[index]) : 0;
-    const auto b = index < right.size() ? static_cast<unsigned char>(right[index]) : 0;
-    difference = static_cast<unsigned char>(difference | (a ^ b));
+    const auto a = index < left.size() ? static_cast<unsigned char>(left[index]) : 0U;
+    const auto b = index < right.size() ? static_cast<unsigned char>(right[index]) : 0U;
+    difference = difference | static_cast<std::size_t>(a ^ b);
   }
   return difference == 0;
 }
 
 std::string DigestService::randomToken(std::size_t bytes) {
+  if (bytes == 0 || bytes > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return {};
   std::vector<unsigned char> raw(bytes);
-  if (RAND_bytes(raw.data(), static_cast<int>(raw.size())) != 1) {
-    std::random_device device;
-    for (auto& value : raw) value = static_cast<unsigned char>(device());
-  }
-  return hexEncode(raw.data(), raw.size());
+  if (RAND_bytes(raw.data(), static_cast<int>(raw.size())) != 1) return {};
+  auto encoded = hexEncode(raw.data(), raw.size());
+  OPENSSL_cleanse(raw.data(), raw.size());
+  return encoded;
 }
 
 std::string DigestService::argon2idHash(std::string_view secret) {
   const auto salt = randomToken(16);
+  if (salt.empty()) return {};
   std::array<char, 256> encoded{};
   const auto result = argon2id_hash_encoded(3, 65536, 1, secret.data(), secret.size(), salt.data(), salt.size(), 32, encoded.data(), encoded.size());
   return result == ARGON2_OK ? std::string(encoded.data()) : std::string{};
 }
 
 bool DigestService::argon2idVerify(std::string_view secret, std::string_view encodedHash) {
-  if (encodedHash.empty()) return false;
-  return argon2id_verify(encodedHash.data(), secret.data(), secret.size()) == ARGON2_OK;
+  if (encodedHash.empty() || encodedHash.find('\0') != std::string_view::npos) return false;
+  // argon2id_verify expects a null-terminated C string; copy from string_view to avoid OOB reads.
+  const std::string encoded(encodedHash);
+  return argon2id_verify(encoded.c_str(), secret.data(), secret.size()) == ARGON2_OK;
 }
 
 std::string DigestService::encryptSecret(std::string_view keyMaterial, std::string_view plaintext) {
-  if (keyMaterial.empty()) return {};
-  const auto key = deriveSecretKey(keyMaterial);
+  if (keyMaterial.empty() || plaintext.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return {};
+  std::array<unsigned char, 32> key{};
+  CleanseGuard keyGuard(key.data(), key.size());
+  if (!deriveSecretKey(keyMaterial, key)) return {};
   std::array<unsigned char, 12> nonce{};
   if (RAND_bytes(nonce.data(), static_cast<int>(nonce.size())) != 1) return {};
-  EVP_CIPHER_CTX* context = EVP_CIPHER_CTX_new();
-  if (context == nullptr) return {};
+  CipherContextPtr context(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+  if (!context) return {};
   std::vector<unsigned char> encrypted(plaintext.size() + EVP_MAX_BLOCK_LENGTH);
   std::array<unsigned char, 16> tag{};
   int written = 0;
   int finalWritten = 0;
-  const bool initialized = EVP_EncryptInit_ex(context, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
-                           EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(nonce.size()), nullptr) == 1 &&
-                           EVP_EncryptInit_ex(context, nullptr, nullptr, key.data(), nonce.data()) == 1 &&
-                           EVP_EncryptUpdate(context, encrypted.data(), &written, reinterpret_cast<const unsigned char*>(plaintext.data()), static_cast<int>(plaintext.size())) == 1 &&
-                           EVP_EncryptFinal_ex(context, encrypted.data() + written, &finalWritten) == 1 &&
-                           EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_GET_TAG, static_cast<int>(tag.size()), tag.data()) == 1;
-  EVP_CIPHER_CTX_free(context);
+  const bool initialized = EVP_EncryptInit_ex(context.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+                           EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(nonce.size()), nullptr) == 1 &&
+                           EVP_EncryptInit_ex(context.get(), nullptr, nullptr, key.data(), nonce.data()) == 1 &&
+                           EVP_EncryptUpdate(context.get(), encrypted.data(), &written, reinterpret_cast<const unsigned char*>(plaintext.data()), static_cast<int>(plaintext.size())) == 1 &&
+                           EVP_EncryptFinal_ex(context.get(), encrypted.data() + written, &finalWritten) == 1 &&
+                           EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(tag.size()), tag.data()) == 1;
   if (!initialized) return {};
   encrypted.resize(static_cast<std::size_t>(written + finalWritten));
   std::string result = "v1:" + hexEncode(nonce.data(), nonce.size()) + hexEncode(encrypted.data(), encrypted.size()) + hexEncode(tag.data(), tag.size());
@@ -161,23 +186,26 @@ std::optional<std::string> DigestService::decryptSecret(std::string_view keyMate
   const auto encoded = hexDecode(ciphertext.substr(3));
   if (!encoded.has_value() || encoded->size() < 12 + 16) return std::nullopt;
   const auto& bytes = *encoded;
-  const auto key = deriveSecretKey(keyMaterial);
+  const auto encryptedLength = bytes.size() - 12 - 16;
+  if (encryptedLength > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return std::nullopt;
+  std::array<unsigned char, 32> key{};
+  CleanseGuard keyGuard(key.data(), key.size());
+  if (!deriveSecretKey(keyMaterial, key)) return std::nullopt;
   const auto nonce = bytes.data();
   const auto encrypted = bytes.data() + 12;
-  const auto encryptedLength = bytes.size() - 12 - 16;
   const auto tag = bytes.data() + 12 + encryptedLength;
-  EVP_CIPHER_CTX* context = EVP_CIPHER_CTX_new();
-  if (context == nullptr) return std::nullopt;
+  CipherContextPtr context(EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free);
+  if (!context) return std::nullopt;
   std::vector<unsigned char> plaintext(encryptedLength + EVP_MAX_BLOCK_LENGTH);
+  CleanseGuard plaintextGuard(plaintext.data(), plaintext.size());
   int written = 0;
   int finalWritten = 0;
-  bool valid = EVP_DecryptInit_ex(context, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
-               EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
-               EVP_DecryptInit_ex(context, nullptr, nullptr, key.data(), nonce) == 1 &&
-               EVP_DecryptUpdate(context, plaintext.data(), &written, encrypted, static_cast<int>(encryptedLength)) == 1 &&
-               EVP_CIPHER_CTX_ctrl(context, EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char*>(tag)) == 1 &&
-               EVP_DecryptFinal_ex(context, plaintext.data() + written, &finalWritten) == 1;
-  EVP_CIPHER_CTX_free(context);
+  const bool valid = EVP_DecryptInit_ex(context.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+                     EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+                     EVP_DecryptInit_ex(context.get(), nullptr, nullptr, key.data(), nonce) == 1 &&
+                     EVP_DecryptUpdate(context.get(), plaintext.data(), &written, encrypted, static_cast<int>(encryptedLength)) == 1 &&
+                     EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char*>(tag)) == 1 &&
+                     EVP_DecryptFinal_ex(context.get(), plaintext.data() + written, &finalWritten) == 1;
   if (!valid) return std::nullopt;
   return std::string(reinterpret_cast<const char*>(plaintext.data()), static_cast<std::size_t>(written + finalWritten));
 }

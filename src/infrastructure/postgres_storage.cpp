@@ -44,7 +44,7 @@ std::string postgresSql(std::string sql) {
   replaceAll(sql, "datetime('now','+30 minutes')", "(CURRENT_TIMESTAMP + INTERVAL '30 minutes')");
   replaceAll(sql, "datetime('now','+7 days')", "(CURRENT_TIMESTAMP + INTERVAL '7 days')");
   replaceAll(sql, "datetime('now')", "CURRENT_TIMESTAMP");
-  const std::regex relativeDate("datetime\\('now','([+-])([0-9]+) ([a-zA-Z]+)'\\)");
+  static const std::regex relativeDate("datetime\\('now','([+-])([0-9]+) ([a-zA-Z]+)'\\)");
   sql = std::regex_replace(sql, relativeDate, "(CURRENT_TIMESTAMP $1 INTERVAL '$2 $3')");
 
   std::string result;
@@ -115,6 +115,7 @@ bool PostgresStorage::migrate(const std::string& directory) {
   std::sort(files.begin(), files.end());
   for (const auto& file : files) {
     std::ifstream stream(file);
+    if (!stream.is_open()) { setError("migration file could not be opened"); return false; }
     std::stringstream content;
     content << stream.rdbuf();
     auto* result = PQexec(connection_, content.str().c_str());
@@ -329,9 +330,16 @@ shared::Json PostgresStorage::verifyEvidence(const std::string& tenantId) const 
   const auto rows = queryUnlocked("SELECT id,sequence_no,tenant_id,aggregate_type,aggregate_id,event_type,actor_type,actor_id,payload_json,occurred_at,trace_id,previous_hash,event_hash FROM evidence_events WHERE tenant_id=? ORDER BY sequence_no", {tenantId});
   std::string previous(64, '0'); int broken = 0; long long checked = 0;
   for (const auto& row : rows) {
-    const auto event = shared::Json{{"id", row.at("id")}, {"sequence_no", row.at("sequence_no")}, {"tenant_id", row.at("tenant_id")}, {"aggregate_type", row.at("aggregate_type")}, {"aggregate_id", row.at("aggregate_id")}, {"event_type", row.at("event_type")}, {"actor_type", row.at("actor_type")}, {"actor_id", row.at("actor_id")}, {"payload", shared::Json::parse(row.at("payload_json").get<std::string>())}, {"occurred_at", row.at("occurred_at")}, {"trace_id", row.at("trace_id")}, {"previous_hash", row.at("previous_hash")}};
-    const auto expected = shared::DigestService::sha256Hex(shared::CanonicalJson::serialize(event));
     ++checked;
+    shared::Json payload;
+    try {
+      payload = shared::Json::parse(row.at("payload_json").get<std::string>());
+    } catch (const std::exception&) {
+      broken = static_cast<int>(row.at("sequence_no"));
+      break;
+    }
+    const auto event = shared::Json{{"id", row.at("id")}, {"sequence_no", row.at("sequence_no")}, {"tenant_id", row.at("tenant_id")}, {"aggregate_type", row.at("aggregate_type")}, {"aggregate_id", row.at("aggregate_id")}, {"event_type", row.at("event_type")}, {"actor_type", row.at("actor_type")}, {"actor_id", row.at("actor_id")}, {"payload", std::move(payload)}, {"occurred_at", row.at("occurred_at")}, {"trace_id", row.at("trace_id")}, {"previous_hash", row.at("previous_hash")}};
+    const auto expected = shared::DigestService::sha256Hex(shared::CanonicalJson::serialize(event));
     if (row.at("previous_hash") != previous || row.at("event_hash") != expected) { broken = static_cast<int>(row.at("sequence_no")); break; }
     previous = row.at("event_hash");
   }

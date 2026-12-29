@@ -63,6 +63,7 @@ shared::Result<std::vector<FleetImportRow>> Interoperability::parseFleetCsv(cons
   int lineNumber = 0;
   if (!std::getline(input, line)) return shared::Result<std::vector<FleetImportRow>>::failure(invalid("Fleet CSV has no header."));
   ++lineNumber;
+  if (!line.empty() && line.back() == '\r') line.pop_back();
   if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF && static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) line.erase(0, 3);
   const auto header = csvRecord(line, lineNumber);
   if (!header.ok() || *header.value != std::vector<std::string>{"stable_key", "hardware_model", "architecture", "environment"}) return shared::Result<std::vector<FleetImportRow>>::failure(invalid("Fleet CSV header must be stable_key,hardware_model,architecture,environment.", lineNumber));

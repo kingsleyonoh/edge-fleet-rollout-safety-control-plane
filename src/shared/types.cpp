@@ -1,19 +1,10 @@
 #include "shared/types.hpp"
 
-#include <array>
-#include <iomanip>
-#include <sstream>
+#include "shared/digest_service.hpp"
 
 namespace edgefleet::shared {
 
-Uuid Uuid::generate() {
-  std::random_device device;
-  std::mt19937_64 generator(device());
-  std::array<std::uint64_t, 2> words{generator(), generator()};
-  std::ostringstream output;
-  output << std::hex << std::setfill('0') << std::setw(16) << words[0] << std::setw(16) << words[1];
-  return Uuid(output.str());
-}
+Uuid Uuid::generate() { return Uuid(DigestService::randomToken(16)); }
 
 bool Uuid::isValid() const { return value_.size() == 32 && value_.find_first_not_of("0123456789abcdef") == std::string::npos; }
 
