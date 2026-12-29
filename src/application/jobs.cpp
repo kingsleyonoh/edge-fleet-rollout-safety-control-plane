@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <sstream>
+#include <unordered_map>
 
 #if defined(EDGEFLEET_HAS_DUCKDB)
 #include <duckdb.h>
@@ -132,13 +133,11 @@ int activateNextStage(infrastructure::Storage& storage, const std::string& tenan
       return -1;
     }
   }
-  const auto members = storage.query("SELECT m.device_id FROM release_memberships m LEFT JOIN release_assignments a ON a.tenant_id=m.tenant_id AND a.release_id=m.release_id AND a.device_id=m.device_id WHERE m.tenant_id=? AND m.release_id=? AND m.cohort_ordinal < ? AND a.id IS NULL ORDER BY m.cohort_ordinal", {tenantId, releaseId, std::to_string(count)});
+  const auto members = storage.query("SELECT m.device_id,d.desired_generation FROM release_memberships m JOIN devices d ON d.tenant_id=m.tenant_id AND d.id=m.device_id LEFT JOIN release_assignments a ON a.tenant_id=m.tenant_id AND a.release_id=m.release_id AND a.device_id=m.device_id WHERE m.tenant_id=? AND m.release_id=? AND m.cohort_ordinal < ? AND a.id IS NULL AND d.lifecycle_status NOT IN ('quarantined','decommissioned') ORDER BY m.cohort_ordinal", {tenantId, releaseId, std::to_string(count)});
   int assigned = 0;
   for (const auto& member : members) {
     const auto deviceId = member.at("device_id").get<std::string>();
-    const auto device = storage.query("SELECT desired_generation FROM devices WHERE tenant_id=? AND id=? AND lifecycle_status NOT IN ('quarantined','decommissioned')", {tenantId, deviceId});
-    if (device.empty()) continue;
-    const auto generation = std::max<long long>(1, device.front().value("desired_generation", 0LL) + 1);
+    const auto generation = std::max<long long>(1, member.value("desired_generation", 0LL) + 1);
     const auto assignmentId = shared::Uuid::generate().str();
     const auto assignment = storage.execute("INSERT OR IGNORE INTO release_assignments(id,tenant_id,release_id,stage_id,device_id,desired_artifact_id,desired_generation,state,commanded_at,updated_at) SELECT ?,tenant_id,?,?,?,artifact_id,?,'commanded',datetime('now'),datetime('now') FROM releases WHERE tenant_id=? AND id=?", {assignmentId, releaseId, stageId, deviceId, std::to_string(generation), tenantId, releaseId});
     if (!assignment) continue;
@@ -160,11 +159,9 @@ bool issueRollbackCommands(infrastructure::Storage& storage, const std::string& 
       !shared::DigestService::constantTimeEqual(shared::DigestService::sha256File(release.front().value("storage_key", "")), release.front().value("sha256_digest", ""))) return false;
   const auto rollbackArtifact = release.front().value("rollback_artifact_id", "");
   if (rollbackArtifact.empty()) return false;
-  const auto assignments = storage.query("SELECT id,device_id,stage_id FROM release_assignments WHERE tenant_id=? AND release_id=? AND state IN ('commanded','acknowledged','converged','failed','stranded')", {tenantId, releaseId});
+  const auto assignments = storage.query("SELECT a.id,a.device_id,a.stage_id,d.desired_generation FROM release_assignments a JOIN devices d ON d.tenant_id=a.tenant_id AND d.id=a.device_id WHERE a.tenant_id=? AND a.release_id=? AND a.state IN ('commanded','acknowledged','converged','failed','stranded')", {tenantId, releaseId});
   for (const auto& assignment : assignments) {
-    const auto device = storage.query("SELECT desired_generation FROM devices WHERE tenant_id=? AND id=?", {tenantId, assignment.at("device_id").get<std::string>()});
-    if (device.empty()) continue;
-    const auto generation = device.front().value("desired_generation", 0LL) + 1;
+    const auto generation = assignment.value("desired_generation", 0LL) + 1;
     if (!storage.execute("UPDATE release_assignments SET desired_artifact_id=?,desired_generation=?,state='pending',updated_at=datetime('now') WHERE tenant_id=? AND id=?", {rollbackArtifact, std::to_string(generation), tenantId, assignment.at("id").get<std::string>()})) return false;
     if (!storage.execute("UPDATE devices SET desired_generation=CASE WHEN desired_generation<? THEN ? ELSE desired_generation END,updated_at=datetime('now') WHERE tenant_id=? AND id=?", {std::to_string(generation), std::to_string(generation), tenantId, assignment.at("device_id").get<std::string>()})) return false;
     if (!storage.execute("INSERT OR IGNORE INTO rollout_commands(id,tenant_id,release_id,stage_id,assignment_id,device_id,command_type,desired_generation,artifact_id,payload_json,idempotency_key,not_before,expires_at,issued_at) VALUES(?,?,?,?,?,?, 'rollback',?,?,?, ?,datetime('now'),datetime('now','+7 days'),datetime('now'))", {shared::Uuid::generate().str(), tenantId, releaseId, assignment.at("stage_id").get<std::string>(), assignment.at("id").get<std::string>(), assignment.at("device_id").get<std::string>(), std::to_string(generation), rollbackArtifact, "{}", "rollback-" + assignment.at("id").get<std::string>() + "-" + std::to_string(generation)})) return false;
@@ -438,13 +435,22 @@ int IotHealthPoller::run(infrastructure::Storage& storage, const std::string& te
       return 0;
     }
     const bool committed = storage.transaction([&] {
+      std::unordered_map<std::string, std::pair<std::string, std::string>> activeAssignments;
       for (const auto& reading : *readings.value) {
-        const auto assignment = storage.query("SELECT release_id,stage_id FROM release_assignments WHERE tenant_id=? AND device_id=? AND state IN ('pending','commanded','acknowledged') ORDER BY desired_generation DESC LIMIT 1", {tenantId, reading.deviceId});
-        if (assignment.empty()) continue;
+        auto found = activeAssignments.find(reading.deviceId);
+        if (found == activeAssignments.end()) {
+          const auto assignment = storage.query("SELECT release_id,stage_id FROM release_assignments WHERE tenant_id=? AND device_id=? AND state IN ('pending','commanded','acknowledged') ORDER BY desired_generation DESC LIMIT 1", {tenantId, reading.deviceId});
+          if (assignment.empty()) {
+            activeAssignments.emplace(reading.deviceId, std::pair<std::string, std::string>{});
+            continue;
+          }
+          found = activeAssignments.emplace(reading.deviceId, std::make_pair(assignment.front().at("release_id").get<std::string>(), assignment.front().at("stage_id").get<std::string>())).first;
+        }
+        if (found->second.first.empty()) continue;
         const auto duplicate = storage.query("SELECT id FROM health_samples WHERE tenant_id=? AND source='iot_rest_v1' AND source_event_id=? AND metric_name=? LIMIT 1", {tenantId, reading.sourceEventId, reading.metricName});
         if (!duplicate.empty()) continue;
         if (!reading.fresh) ++stale;
-        if (!storage.execute("INSERT INTO health_samples(id,tenant_id,release_id,stage_id,device_id,source,source_event_id,metric_name,metric_value,unit,observed_at,received_at,freshness_state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now'),?,datetime('now'))", {shared::Uuid::generate().str(), tenantId, assignment.front().at("release_id").get<std::string>(), assignment.front().at("stage_id").get<std::string>(), reading.deviceId, "iot_rest_v1", reading.sourceEventId, reading.metricName, std::to_string(reading.value), reading.unit, reading.observedAt, reading.fresh ? "fresh" : "stale"})) return false;
+        if (!storage.execute("INSERT INTO health_samples(id,tenant_id,release_id,stage_id,device_id,source,source_event_id,metric_name,metric_value,unit,observed_at,received_at,freshness_state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now'),?,datetime('now'))", {shared::Uuid::generate().str(), tenantId, found->second.first, found->second.second, reading.deviceId, "iot_rest_v1", reading.sourceEventId, reading.metricName, std::to_string(reading.value), reading.unit, reading.observedAt, reading.fresh ? "fresh" : "stale"})) return false;
         ++inserted;
       }
       const auto cursor = shared::CanonicalJson::serialize({{"last_poll_at", shared::TenantClock::nowIso8601()}, {"accepted_samples", inserted}});

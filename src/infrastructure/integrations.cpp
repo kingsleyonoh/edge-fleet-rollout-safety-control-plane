@@ -1,11 +1,13 @@
 #include "infrastructure/integrations.hpp"
 
+#include <cctype>
 #include <cmath>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
 
 #include "shared/canonical_json.hpp"
+#include "shared/config.hpp"
 #include "shared/digest_service.hpp"
 
 namespace edgefleet::infrastructure {
@@ -54,6 +56,23 @@ std::string appendPath(const std::string& endpoint, const std::string& path) {
 }
 
 bool isSuccess(int status) { return status >= 200 && status < 300; }
+
+bool hasHeaderControlChars(std::string_view value) {
+  for (const auto character : value) {
+    if (character == '\r' || character == '\n' || character == '\0') return true;
+  }
+  return false;
+}
+
+bool validPathSegmentToken(std::string_view value) {
+  if (value.empty() || value.size() > 128 || value == "." || value == "..") return false;
+  if (value.find("..") != std::string_view::npos) return false;
+  for (const auto character : value) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (!std::isalnum(byte) && character != '-' && character != '_' && character != '.') return false;
+  }
+  return true;
+}
 
 DeliveryResult classifyResponse(const shared::Result<shared::HttpClientResponse>& response) {
   if (!response.ok()) return {DeliveryDisposition::retryable_failure, 0, response.error->code, {}, {}};
@@ -202,11 +221,16 @@ DeliveryResult AdapterContract::liveDelivery(const std::string& adapterType, con
                                               const shared::Json& payload, const std::string& idempotencyKey, const shared::Json& settings,
                                               shared::HttpClientPool& clientPool) {
   if (endpoint.empty() || apiKey.empty()) return {DeliveryDisposition::permanent_failure, 0, "ADAPTER_SECRET_UNAVAILABLE", {}, {}};
+  if (!shared::isSafePrivateHttpUrl(endpoint)) return {DeliveryDisposition::permanent_failure, 0, "UNSAFE_ADAPTER_URL", {}, {}};
+  if (hasHeaderControlChars(apiKey) || hasHeaderControlChars(idempotencyKey)) {
+    return {DeliveryDisposition::permanent_failure, 0, "ADAPTER_HEADER_INVALID", {}, {}};
+  }
   std::string path;
   if (adapterType == "notification_hub_v1") path = "/api/events";
   else if (adapterType == "workflow_manual_v1") {
     const auto workflowId = settings.value("workflow_id", "");
     if (workflowId.empty()) return {DeliveryDisposition::permanent_failure, 0, "WORKFLOW_ID_REQUIRED", {}, {}};
+    if (!validPathSegmentToken(workflowId)) return {DeliveryDisposition::permanent_failure, 0, "WORKFLOW_ID_INVALID", {}, {}};
     path = "/api/workflows/" + workflowId + "/execute";
   }
   else return {DeliveryDisposition::permanent_failure, 0, "ADAPTER_OPERATION_UNSUPPORTED", {}, {}};
@@ -240,6 +264,8 @@ DeliveryResult AdapterContract::testConnection(const std::string& adapterType, c
                                                 const shared::Json& settings, shared::HttpClientPool& clientPool) {
   (void)settings;
   if (endpoint.empty() || apiKey.empty()) return {DeliveryDisposition::permanent_failure, 0, "ADAPTER_SECRET_UNAVAILABLE", {}, {}};
+  if (!shared::isSafePrivateHttpUrl(endpoint)) return {DeliveryDisposition::permanent_failure, 0, "UNSAFE_ADAPTER_URL", {}, {}};
+  if (hasHeaderControlChars(apiKey)) return {DeliveryDisposition::permanent_failure, 0, "ADAPTER_HEADER_INVALID", {}, {}};
   shared::HttpClientRequest request;
   request.method = "GET";
   request.url = appendPath(endpoint, adapterType == "iot_rest_v1" ? "/api/health" : "/health");
@@ -250,6 +276,8 @@ DeliveryResult AdapterContract::testConnection(const std::string& adapterType, c
 shared::Result<shared::Json> AdapterContract::liveIotReadings(const std::string& endpoint, const std::string& apiKey,
                                                               const std::string& cursor, shared::HttpClientPool& clientPool) {
   if (endpoint.empty() || apiKey.empty()) return shared::Result<shared::Json>::failure({"ADAPTER_SECRET_UNAVAILABLE", "The IoT adapter secret is unavailable.", 503});
+  if (!shared::isSafePrivateHttpUrl(endpoint)) return shared::Result<shared::Json>::failure({"UNSAFE_ADAPTER_URL", "The IoT adapter endpoint is not an approved private or loopback HTTP(S) URL.", 422});
+  if (hasHeaderControlChars(apiKey) || hasHeaderControlChars(cursor)) return shared::Result<shared::Json>::failure({"ADAPTER_HEADER_INVALID", "The IoT adapter request contains invalid header characters.", 422});
   shared::HttpClientRequest request;
   request.method = "GET";
   request.url = appendPath(endpoint, "/api/readings");
@@ -257,6 +285,7 @@ shared::Result<shared::Json> AdapterContract::liveIotReadings(const std::string&
   if (!cursor.empty()) request.headers["X-EdgeFleet-Cursor"] = cursor;
   const auto response = clientPool.request(request);
   if (!response.ok()) return shared::Result<shared::Json>::failure(*response.error);
+  if (response.value->statusCode >= 300 && response.value->statusCode < 400) return shared::Result<shared::Json>::failure({"SSRF_REDIRECT_REJECTED", "Adapter redirects are not followed.", 502});
   if (!isSuccess(response.value->statusCode)) return shared::Result<shared::Json>::failure({response.value->statusCode == 401 || response.value->statusCode == 403 ? "ADAPTER_UNAUTHORIZED" : "IOT_UPSTREAM_UNAVAILABLE", "The IoT adapter did not return readings.", response.value->statusCode >= 400 ? response.value->statusCode : 503});
   try {
     const auto body = shared::Json::parse(response.value->body);
@@ -268,12 +297,16 @@ shared::Result<shared::Json> AdapterContract::liveIotReadings(const std::string&
 shared::Result<std::string> AdapterContract::liveWorkflowStatus(const std::string& endpoint, const std::string& apiKey,
                                                                 const std::string& executionId, shared::HttpClientPool& clientPool) {
   if (endpoint.empty() || apiKey.empty() || executionId.empty()) return shared::Result<std::string>::failure({"WORKFLOW_STATUS_UNAVAILABLE", "The workflow execution cannot be observed.", 503});
+  if (!shared::isSafePrivateHttpUrl(endpoint)) return shared::Result<std::string>::failure({"UNSAFE_ADAPTER_URL", "The workflow adapter endpoint is not an approved private or loopback HTTP(S) URL.", 422});
+  if (!validPathSegmentToken(executionId)) return shared::Result<std::string>::failure({"WORKFLOW_EXECUTION_ID_INVALID", "The workflow execution identifier is invalid.", 422});
+  if (hasHeaderControlChars(apiKey)) return shared::Result<std::string>::failure({"ADAPTER_HEADER_INVALID", "The workflow adapter request contains invalid header characters.", 422});
   shared::HttpClientRequest request;
   request.method = "GET";
   request.url = appendPath(endpoint, "/api/executions/" + executionId);
   request.headers = {{"Accept", "application/json"}, {"X-API-Key", apiKey}};
   const auto response = clientPool.request(request);
   if (!response.ok()) return shared::Result<std::string>::failure(*response.error);
+  if (response.value->statusCode >= 300 && response.value->statusCode < 400) return shared::Result<std::string>::failure({"SSRF_REDIRECT_REJECTED", "Adapter redirects are not followed.", 502});
   if (!isSuccess(response.value->statusCode)) return shared::Result<std::string>::failure({"WORKFLOW_STATUS_UNAVAILABLE", "The workflow execution status is unavailable.", response.value->statusCode >= 400 ? response.value->statusCode : 503});
   try {
     const auto body = shared::Json::parse(response.value->body);

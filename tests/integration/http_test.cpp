@@ -81,6 +81,49 @@ TEST_CASE("the HTTP adapter serves a real loopback socket with security headers"
   REQUIRE(response.find("{\"path\":\"/health\"}") != std::string::npos);
 }
 
+TEST_CASE("the HTTP adapter rejects duplicate Content-Length headers", "[integration][http][security]") {
+  edgefleet::web::HttpServer server("127.0.0.1", 0, [](const auto&) {
+    return edgefleet::web::HttpResponse{200, "application/json", "{}", {}};
+  });
+#ifdef _WIN32
+  WSADATA data{};
+  REQUIRE(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+#endif
+  std::atomic<bool> started{false};
+  std::thread serverThread([&] { started = server.start(); });
+  for (int attempt = 0; attempt < 100 && server.boundPort() == 0; ++attempt) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  REQUIRE(server.boundPort() != 0);
+#ifdef _WIN32
+  const auto socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  REQUIRE(socket != INVALID_SOCKET);
+#else
+  const auto socket = ::socket(AF_INET, SOCK_STREAM, 0);
+  REQUIRE(socket >= 0);
+#endif
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(static_cast<unsigned short>(server.boundPort()));
+  REQUIRE(inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) == 1);
+  REQUIRE(::connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  const std::string requestText = "POST /api/setup HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}";
+  REQUIRE(::send(socket, requestText.data(), static_cast<int>(requestText.size()), 0) == static_cast<int>(requestText.size()));
+  std::string response;
+  char buffer[1024]{};
+  int received = 0;
+  while ((received = ::recv(socket, buffer, sizeof(buffer), 0)) > 0) response.append(buffer, received);
+#ifdef _WIN32
+  closesocket(socket);
+  WSACleanup();
+#else
+  close(socket);
+#endif
+  server.stop();
+  serverThread.join();
+  REQUIRE(started);
+  REQUIRE(response.find("HTTP/1.1 400 Bad Request") != std::string::npos);
+  REQUIRE(response.find("DUPLICATE_CONTENT_LENGTH") != std::string::npos);
+}
+
 TEST_CASE("the HTTP adapter spools large request bodies and enforces the transport ceiling", "[integration][http][security]") {
   const auto spoolDirectory = std::filesystem::temp_directory_path() / ("edgefleet-http-spool-" + edgefleet::shared::Uuid::generate().str());
   std::atomic<bool> spooled{false};
@@ -191,6 +234,21 @@ TEST_CASE("browser mutations require the session-bound CSRF token and live adapt
   const auto unsafeResponse = app.handle(unsafeAdapter);
   REQUIRE(unsafeResponse.status == 422);
   REQUIRE(nlohmann::json::parse(unsafeResponse.body).at("error").at("code") == "UNSAFE_ADAPTER_URL");
+
+  auto oversizedJson = request("POST", "/api/fleets", std::string(2ULL * 1024ULL * 1024ULL + 16, 'a'), apiKey);
+  oversizedJson.headers["idempotency-key"] = "oversized-json";
+  const auto oversizedResponse = app.handle(oversizedJson);
+  REQUIRE(oversizedResponse.status == 413);
+  REQUIRE(nlohmann::json::parse(oversizedResponse.body).at("error").at("code") == "REQUEST_BODY_TOO_LARGE");
+
+  auto firstFleet = request("POST", "/api/fleets", R"({"slug":"dup-fleet","name":"First","environment":"development"})", apiKey);
+  firstFleet.headers["idempotency-key"] = "dup-fleet-1";
+  REQUIRE(app.handle(firstFleet).status == 201);
+  auto dupFleet = request("POST", "/api/fleets", R"({"slug":"dup-fleet","name":"Second","environment":"development"})", apiKey);
+  dupFleet.headers["idempotency-key"] = "dup-fleet-2";
+  const auto dupResponse = app.handle(dupFleet);
+  REQUIRE(dupResponse.status == 409);
+  REQUIRE(dupResponse.body.find("UNIQUE constraint") == std::string::npos);
 }
 
 TEST_CASE("integration administration configures, tests, enables, and safely disables supported adapters", "[integration][adapter][security]") {

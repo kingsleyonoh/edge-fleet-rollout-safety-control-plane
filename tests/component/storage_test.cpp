@@ -109,6 +109,21 @@ TEST_CASE("storage transactions roll back business rows and evidence together", 
   std::filesystem::remove(dbPath);
 }
 
+TEST_CASE("SQLite storage fails cleanly on missing migration directory and preserves NUL-safe binds", "[component][security]") {
+  const auto dbPath = std::filesystem::temp_directory_path() / ("edgefleet-sqlite-safety-" + edgefleet::shared::Uuid::generate().str() + ".db");
+  {
+    edgefleet::infrastructure::SqliteStorage storage(dbPath.string());
+    REQUIRE(storage.open());
+    REQUIRE_FALSE(storage.migrate((std::filesystem::temp_directory_path() / "edgefleet-does-not-exist-dir").string()));
+    REQUIRE(storage.migrate((std::filesystem::path(EDGEFLEET_SOURCE_DIR) / "migrations" / "sqlite").string()));
+    const std::string withNull("prefix\0suffix", 13);
+    const auto rows = storage.query("SELECT length(CAST(? AS BLOB)) AS len", {withNull});
+    REQUIRE(rows.size() == 1);
+    REQUIRE(rows.front().at("len").get<int>() == 13);
+  }
+  std::filesystem::remove(dbPath);
+}
+
 #if defined(EDGEFLEET_HAS_POSTGRES)
 TEST_CASE("PostgreSQL storage satisfies the shared tenant and evidence contract", "[component][postgres][security]") {
   const auto* connectionString = std::getenv("EDGEFLEET_TEST_DATABASE_URL");

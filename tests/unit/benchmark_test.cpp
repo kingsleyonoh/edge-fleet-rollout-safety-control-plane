@@ -100,3 +100,19 @@ TEST_CASE("evidence replay reports the first changed event", "[unit]") {
   REQUIRE(replay.value->divergence.at("expected_event").at("event_type") == "release.started");
   REQUIRE(replay.value->divergence.at("actual_event").at("event_type") == "release.paused");
 }
+
+TEST_CASE("evidence replay bounds oversized divergent events without throwing", "[unit][safety]") {
+  const std::string largePayload((1U << 20U) + 128, 'z');
+  const auto expected = edgefleet::shared::Json::array({
+      edgefleet::shared::Json{{"sequence_no", 1}, {"payload", "small"}},
+  });
+  const auto actual = edgefleet::shared::Json::array({
+      edgefleet::shared::Json{{"sequence_no", 1}, {"payload", largePayload}},
+  });
+  const auto expectedDigest = edgefleet::shared::DigestService::sha256Hex(edgefleet::shared::CanonicalJson::serialize(expected));
+  const auto replay = edgefleet::domain::ReplayEngine::evidence(actual, expected, expectedDigest);
+  REQUIRE(replay.ok());
+  REQUIRE(replay.value->status == "diverged");
+  REQUIRE(replay.value->divergence.at("actual_event").value("truncated", false));
+  REQUIRE(replay.value->divergence.at("actual_event").at("original_bytes").get<std::size_t>() > (1U << 20U));
+}

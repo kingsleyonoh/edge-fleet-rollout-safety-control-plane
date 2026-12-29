@@ -18,9 +18,11 @@ coverage
 # Runtime data and secrets
 data
 local-secrets
-.env
-.env.*
+.env*
 !.env.example
+**/credentials.json
+**/*.key
+**/*.pem
 logs
 tmp
 

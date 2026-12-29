@@ -38,11 +38,11 @@ test-results/
 tools/klevar-pi-package/
 
 # Environment and secrets
-.env
-.env.local
-.env.*.local
-.env.production
+.env*
 !.env.example
+**/credentials.json
+**/*.key
+**/*.pem
 
 # Editors and operating systems
 .vscode/

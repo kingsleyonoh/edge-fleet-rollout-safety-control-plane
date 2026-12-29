@@ -10,13 +10,17 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <random>
 #include <sstream>
 #include <vector>
+
+#include "shared/digest_service.hpp"
 
 #ifdef _WIN32
 #include <aclapi.h>
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace edgefleet::shared {
@@ -48,15 +52,7 @@ int parseInt(std::string_view value, int fallback) {
   return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() ? result : fallback;
 }
 
-std::string generatedSecret() {
-  std::random_device device;
-  std::mt19937_64 generator(device());
-  std::uniform_int_distribution<unsigned int> distribution(0, 255);
-  std::ostringstream result;
-  result << std::hex << std::setfill('0');
-  for (int index = 0; index < 32; ++index) result << std::setw(2) << distribution(generator);
-  return result.str();
-}
+std::string generatedSecret() { return DigestService::randomToken(32); }
 
 bool protectRuntimeSecretFile(const std::filesystem::path& path) {
 #ifdef _WIN32
@@ -90,48 +86,69 @@ std::string runtimeSecret(std::string_view name, std::string supplied, bool pers
     std::ifstream input(path);
     std::string line;
     while (std::getline(input, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
       const auto equals = line.find('=');
       if (equals != std::string::npos && line.substr(0, equals) == name) { value = line.substr(equals + 1); break; }
     }
   }
   if (value.empty()) {
     value = generatedSecret();
+    if (value.empty()) return {};
+#ifdef _WIN32
     std::ofstream output(path, std::ios::app);
     if (!output) return {};
     output << name << "=" << value << "\n";
     output.close();
     if (!protectRuntimeSecretFile(path)) return {};
+#else
+    const auto fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) return {};
+    const auto lineText = std::string(name) + "=" + value + "\n";
+    std::size_t written = 0;
+    while (written < lineText.size()) {
+      const auto count = ::write(fd, lineText.data() + written, lineText.size() - written);
+      if (count <= 0) { ::close(fd); return {}; }
+      written += static_cast<std::size_t>(count);
+    }
+    ::close(fd);
+    if (!protectRuntimeSecretFile(path)) return {};
+#endif
   }
   return value;
 }
 
 bool safeLocalUrl(std::string_view value) {
+  for (const auto character : value) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte < 0x20 || byte == 0x7f) return false;
+  }
   const auto scheme = value.find("://");
   if (scheme == std::string_view::npos || (value.substr(0, scheme) != "http" && value.substr(0, scheme) != "https")) return false;
   const auto start = scheme + 3;
   const auto end = value.find_first_of("/?#", start);
   const auto authority = value.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
-  if (authority.empty() || authority.find('@') != std::string::npos) return false;
+  if (authority.empty() || authority.find('@') != std::string_view::npos) return false;
+  for (const auto character : authority) if (std::isspace(static_cast<unsigned char>(character)) || character == '\\') return false;
   std::string host;
   if (authority.front() == '[') {
     const auto closing = authority.find(']');
-    if (closing == std::string::npos || (closing + 1 < authority.size() && authority[closing + 1] != ':')) return false;
+    if (closing == std::string_view::npos || (closing + 1 < authority.size() && authority[closing + 1] != ':')) return false;
     host = authority.substr(1, closing - 1);
     if (closing + 1 < authority.size()) {
       const auto port = authority.substr(closing + 2);
       unsigned int parsed = 0;
       const auto result = std::from_chars(port.data(), port.data() + port.size(), parsed);
-      if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed > 65535) return false;
+      if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed < 1 || parsed > 65535) return false;
     }
   } else {
     const auto colon = authority.find(':');
-    if (colon != std::string::npos && authority.find(':', colon + 1) != std::string::npos) return false;
+    if (colon != std::string_view::npos && authority.find(':', colon + 1) != std::string_view::npos) return false;
     host = authority.substr(0, colon);
-    if (colon != std::string::npos) {
+    if (colon != std::string_view::npos) {
       const auto port = authority.substr(colon + 1);
       unsigned int parsed = 0;
       const auto result = std::from_chars(port.data(), port.data() + port.size(), parsed);
-      if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed > 65535) return false;
+      if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed < 1 || parsed > 65535) return false;
     }
   }
   if (host == "localhost" || host == "::1") return true;
@@ -140,7 +157,7 @@ bool safeLocalUrl(std::string_view value) {
   for (std::size_t index = 0; index < octets.size(); ++index) {
     const auto dot = host.find('.', offset);
     const auto part = host.substr(offset, dot == std::string::npos ? std::string::npos : dot - offset);
-    if (part.empty() || part.size() > 3) return false;
+    if (part.empty() || part.size() > 3 || (part.size() > 1 && part.front() == '0')) return false;
     const auto parsed = std::from_chars(part.data(), part.data() + part.size(), octets[index]);
     if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() || octets[index] > 255) return false;
     if (dot == std::string::npos) {
@@ -155,6 +172,10 @@ bool safeLocalUrl(std::string_view value) {
 }
 
 bool validHttpUrl(std::string_view value) {
+  for (const auto character : value) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte < 0x20 || byte == 0x7f) return false;
+  }
   const auto scheme = value.find("://");
   if (scheme == std::string_view::npos || (value.substr(0, scheme) != "http" && value.substr(0, scheme) != "https")) return false;
   const auto start = scheme + 3;
@@ -169,7 +190,7 @@ bool validHttpUrl(std::string_view value) {
       const auto port = authority.substr(closing + 2);
       unsigned int parsed = 0;
       const auto result = std::from_chars(port.data(), port.data() + port.size(), parsed);
-      if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed > 65535) return false;
+      if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed < 1 || parsed > 65535) return false;
     }
     return closing > 1;
   }
@@ -180,7 +201,7 @@ bool validHttpUrl(std::string_view value) {
     const auto port = authority.substr(colon + 1);
     unsigned int parsed = 0;
     const auto result = std::from_chars(port.data(), port.data() + port.size(), parsed);
-    if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed > 65535) return false;
+    if (port.empty() || result.ec != std::errc{} || result.ptr != port.data() + port.size() || parsed < 1 || parsed > 65535) return false;
   }
   return !authority.substr(0, colon).empty();
 }
@@ -342,7 +363,7 @@ std::optional<Error> Config::validate(const Config& config) {
   for (std::size_t index = 0; index < config.stagePercentages.size(); ++index) {
     if (config.stagePercentages[index] <= 0 || (index > 0 && config.stagePercentages[index] <= config.stagePercentages[index - 1])) return Error{"INVALID_STAGE_PLAN", "Stage percentages must increase strictly.", 422};
   }
-  if (config.convergenceTarget <= 0 || config.convergenceTarget > 1 || config.maxOfflineFraction < 0 || config.maxOfflineFraction > 1) return Error{"INVALID_RELEASE_DEFAULT", "Release ratios must be within (0,1].", 422};
+  if (!(config.convergenceTarget > 0.0 && config.convergenceTarget <= 1.0) || !(config.maxOfflineFraction >= 0.0 && config.maxOfflineFraction <= 1.0)) return Error{"INVALID_RELEASE_DEFAULT", "Release ratios must be within (0,1].", 422};
   if (config.metricsHost.empty() || config.metricsPort < 1 || config.metricsPort > 65535) return Error{"INVALID_METRICS_BIND", "Metrics binding is invalid.", 422};
   if (config.metricsHost == config.host && config.metricsPort == config.port) return Error{"METRICS_BIND_CONFLICT", "The metrics listener must use a separate host or port.", 422};
   if (!isSafePrivateHttpUrl(config.iotUrl) || !isSafePrivateHttpUrl(config.notificationUrl) || !isSafePrivateHttpUrl(config.workflowUrl)) return Error{"INVALID_ADAPTER_URL", "Adapter URLs must be explicit private or loopback HTTP(S) endpoints.", 422};

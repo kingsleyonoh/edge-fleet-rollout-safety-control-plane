@@ -1,5 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <limits>
+#include <string>
+#include <string_view>
+
 #include "shared/canonical_json.hpp"
 #include "shared/config.hpp"
 #include "shared/digest_service.hpp"
@@ -60,4 +64,43 @@ TEST_CASE("UUIDs are opaque, non-empty, and distinct", "[unit]") {
   REQUIRE(first.isValid());
   REQUIRE(second.isValid());
   REQUIRE(first != second);
+}
+
+TEST_CASE("digest service handles length wraparound, non-terminated hashes, and token bounds", "[unit][security]") {
+  REQUIRE(DigestService::constantTimeEqual("abc", "abc"));
+  REQUIRE_FALSE(DigestService::constantTimeEqual("abc", "abd"));
+  REQUIRE_FALSE(DigestService::constantTimeEqual(std::string(256, '\0'), ""));
+  REQUIRE(DigestService::randomToken(0).empty());
+  REQUIRE(DigestService::randomToken(16).size() == 32);
+
+  const auto hash = DigestService::argon2idHash("s3cr3t-value");
+  REQUIRE_FALSE(hash.empty());
+  const std::string padded = hash + "GARBAGE_NO_NULL";
+  const std::string_view slice(padded.data(), hash.size());
+  REQUIRE(DigestService::argon2idVerify("s3cr3t-value", slice));
+  REQUIRE_FALSE(DigestService::argon2idVerify("wrong-value", slice));
+}
+
+TEST_CASE("config defaults keep ecosystem integrations disabled and harden SSRF URL checks", "[unit][security]") {
+  const auto defaults = Config::defaultsForTests();
+  REQUIRE_FALSE(defaults.iotEnabled);
+  REQUIRE(defaults.iotFixtureMode);
+  REQUIRE_FALSE(defaults.notificationEnabled);
+  REQUIRE(defaults.notificationFixtureMode);
+  REQUIRE_FALSE(defaults.workflowEnabled);
+  REQUIRE(defaults.workflowFixtureMode);
+
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://127.0.0.1:0"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://010.0.0.1:8080"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://0127.0.0.1:8080"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://169.254.169.254/latest"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://user:pass@127.0.0.1:8080"));
+  REQUIRE_FALSE(edgefleet::shared::isSafePrivateHttpUrl("http://127.0.0.1:8080/\r\nX-Injected: 1"));
+
+  auto nanConfig = Config::defaultsForTests();
+  nanConfig.convergenceTarget = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE(Config::validate(nanConfig).has_value());
+  nanConfig = Config::defaultsForTests();
+  nanConfig.maxOfflineFraction = std::numeric_limits<double>::quiet_NaN();
+  REQUIRE(Config::validate(nanConfig).has_value());
 }

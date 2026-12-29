@@ -10,7 +10,11 @@ namespace {
 
 constexpr std::size_t kDivergenceLimit = 1U << 20U;
 
-std::string capped(const std::string& value) { return value.size() <= kDivergenceLimit ? value : value.substr(0, kDivergenceLimit); }
+edgefleet::shared::Json boundedEventSnapshot(const edgefleet::shared::Json& event) {
+  const auto serialized = edgefleet::shared::CanonicalJson::serialize(event);
+  if (serialized.size() <= kDivergenceLimit) return event;
+  return edgefleet::shared::Json{{"truncated", true}, {"original_bytes", serialized.size()}, {"preview", serialized.substr(0, kDivergenceLimit)}};
+}
 
 }  // namespace
 
@@ -55,8 +59,8 @@ shared::Result<ReplayResult> ReplayEngine::evidence(const shared::Json& events, 
     replay.divergence = {{"kind", "evidence_digest"}, {"expected", replay.expectedDigest}, {"actual", replay.actualDigest}};
     if (firstDivergence.has_value()) {
       replay.divergence["first_divergence_index"] = *firstDivergence;
-      if (*firstDivergence < expectedEvents.size()) replay.divergence["expected_event"] = shared::Json::parse(capped(shared::CanonicalJson::serialize(expectedEvents.at(*firstDivergence))));
-      if (*firstDivergence < events.size()) replay.divergence["actual_event"] = shared::Json::parse(capped(shared::CanonicalJson::serialize(events.at(*firstDivergence))));
+      if (*firstDivergence < expectedEvents.size()) replay.divergence["expected_event"] = boundedEventSnapshot(expectedEvents.at(*firstDivergence));
+      if (*firstDivergence < events.size()) replay.divergence["actual_event"] = boundedEventSnapshot(events.at(*firstDivergence));
     } else {
       replay.divergence["first_divergence_index"] = nullptr;
       replay.divergence["comparison"] = "expected digest differs but no expected event snapshot was retained";

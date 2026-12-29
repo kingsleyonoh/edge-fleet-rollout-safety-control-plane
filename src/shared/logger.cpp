@@ -31,12 +31,27 @@ bool sensitiveKey(std::string_view key) {
   std::string lower(key);
   std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
   return lower.find("secret") != std::string::npos || lower.find("token") != std::string::npos || lower.find("password") != std::string::npos ||
-         lower.find("api_key") != std::string::npos || lower.find("apikey") != std::string::npos || lower.find("credential") != std::string::npos ||
-         lower.find("ciphertext") != std::string::npos || lower.find("private_key") != std::string::npos;
+         lower.find("passphrase") != std::string::npos || lower.find("api_key") != std::string::npos || lower.find("apikey") != std::string::npos ||
+         lower.find("api-key") != std::string::npos || lower.find("credential") != std::string::npos || lower.find("ciphertext") != std::string::npos ||
+         lower.find("private_key") != std::string::npos || lower.find("private-key") != std::string::npos || lower.find("privatekey") != std::string::npos ||
+         lower.find("authorization") != std::string::npos || lower.find("cookie") != std::string::npos || lower.find("bearer") != std::string::npos ||
+         lower.find("signature") != std::string::npos || lower.find("key_hash") != std::string::npos || lower.find("hmac") != std::string::npos ||
+         lower.find("database_url") != std::string::npos || lower == "dsn" || lower.ends_with("_dsn");
+}
+
+std::string redactStringValue(std::string_view raw) {
+  std::string lower(raw);
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+  if (lower.starts_with("bearer ") || raw.starts_with("edge_live_") ||
+      ((lower.starts_with("postgres://") || lower.starts_with("postgresql://")) && raw.find('@') != std::string_view::npos)) {
+    return "[REDACTED]";
+  }
+  return std::string(raw);
 }
 
 Json redact(const Json& value, std::string_view key = {}) {
   if (!key.empty() && sensitiveKey(key)) return "[REDACTED]";
+  if (value.is_string()) return redactStringValue(value.get<std::string>());
   if (value.is_object()) {
     Json result = Json::object();
     for (const auto& [childKey, childValue] : value.items()) result[childKey] = redact(childValue, childKey);
